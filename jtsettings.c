@@ -6186,6 +6186,8 @@ static const RepoLink ABOUT_REPOS[] = {
     { "jtpolkit",    "https://github.com/arch-user-sudo/jtpolkit/activity" },
     { "jtgreeter",   "https://github.com/arch-user-sudo/jtgreeter/activity" },
     { "jtfiles",     "https://github.com/arch-user-sudo/jtfiles/activity" },
+    { "jtimv",       "https://github.com/arch-user-sudo/jtimv/activity" },
+
 };
 #define ABOUT_REPO_COUNT ((int)(sizeof ABOUT_REPOS / sizeof ABOUT_REPOS[0]))
 
