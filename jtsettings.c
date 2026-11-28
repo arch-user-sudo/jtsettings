@@ -3164,7 +3164,7 @@ rainbow_system_read(void)
     return on;
 }
 
-/* Mirror the toggle into the file jtgreeter and JTLab read at startup. */
+/* Mirror the toggle JTLab sent into the file jtgreeter reads at startup. */
 static int
 rainbow_system_write(int on)
 {
@@ -3182,8 +3182,8 @@ rainbow_system_write(int on)
     return ok;
 }
 
-/* Hand the toggle to the bar. jtlabctl is the only live signal: the rest of
- * the desktop follows JTLab's accent, so no per-app broadcast is needed. */
+/* The Appearance switch only asks JTLab to toggle. JTLab broadcasts the result
+ * back over our control socket, which is the one place that applies it. */
 static void
 rainbow_notify_bar(int on)
 {
@@ -3330,17 +3330,9 @@ static void
 appearance_commit(int toggle)
 {
     if (toggle == TOG_RAINBOW) {
-        rainbow_set(g_ui.toggles[TOG_RAINBOW], mono_sec());
-        g_ui.toggles[TOG_RAINBOW] = rainbow_mode ? 1 : 0;
-        appearance_save();
-        int saved = rainbow_system_write(g_ui.toggles[TOG_RAINBOW]);
+        /* Only ask the bar. Its broadcast comes back through our socket handler,
+         * which applies the state and writes the shared on/off file. */
         rainbow_notify_bar(g_ui.toggles[TOG_RAINBOW]);
-        if (!saved)
-            ui_toast("Could not update shared rainbow setting");
-        else
-            ui_toast(g_ui.toggles[TOG_RAINBOW]
-                     ? "Rainbow accent enabled"
-                     : "Rainbow accent disabled");
         return;
     }
 
@@ -6412,6 +6404,10 @@ typedef struct {
 static ForeignToplevel g_toplevels[MAX_FOREIGN_TOPLEVELS];
 static int g_toplevel_count;
 
+/* JTLab sends separate short-lived connections for "rainbow off" and the
+ * following accent. Queue accepted clients instead of dropping the second. */
+#define CTL_CLIENT_QUEUE 16
+
 struct App {
     struct wl_display *display;
     struct wl_registry *registry;
@@ -6468,6 +6464,8 @@ struct App {
 
     int ctl_fd;
     int ctl_client_fd;
+    int ctl_queued[CTL_CLIENT_QUEUE];
+    int ctl_queued_count;
     /* Filesystem identity of our bound socket path.  fstat() on an AF_UNIX
      * fd returns a sockfs inode on Linux, so it cannot be compared with the
      * path's lstat() result. */
@@ -9277,11 +9275,11 @@ static void ctl_handle_line(App *a, char *line)
             on = 0;
         else
             return;
+        /* Socket command from JTLab: apply it, never send it back. */
         rainbow_set(on, mono_sec());
         g_ui.toggles[TOG_RAINBOW] = rainbow_mode ? 1 : 0;
         appearance_save();
         rainbow_system_write(g_ui.toggles[TOG_RAINBOW]);
-        rainbow_notify_bar(g_ui.toggles[TOG_RAINBOW]);
         a->dirty = 1;
         return;
     }
@@ -9299,7 +9297,6 @@ static void ctl_handle_line(App *a, char *line)
             accent_set(rgb);
             appearance_save();
             rainbow_system_write(0);
-            rainbow_notify_bar(0);
             a->dirty = 1;
         }
         return;
@@ -9325,6 +9322,13 @@ static void ctl_close_client(App *a)
         a->ctl_client_fd = -1;
     }
     a->ctl_len = 0;
+    /* Move the next queued connection in so its command is not lost. */
+    if (a->ctl_queued_count > 0) {
+        a->ctl_client_fd = a->ctl_queued[0];
+        memmove(a->ctl_queued, a->ctl_queued + 1,
+                (size_t)(a->ctl_queued_count - 1) * sizeof(a->ctl_queued[0]));
+        a->ctl_queued_count--;
+    }
 }
 
 static void ctl_process(App *a, int flush)
@@ -9397,7 +9401,10 @@ static void ctl_accept(App *a)
             break;
         }
         if (a->ctl_client_fd >= 0) {
-            close(fd);
+            if (a->ctl_queued_count < CTL_CLIENT_QUEUE)
+                a->ctl_queued[a->ctl_queued_count++] = fd;
+            else
+                close(fd);
             continue;
         }
         a->ctl_client_fd = fd;
@@ -9452,7 +9459,9 @@ static int ctl_start(App *a)
     a->ctl_dev = bound_st.st_dev;
     a->ctl_ino = bound_st.st_ino;
 
-    if (listen(fd, 4) < 0) {
+    memset(a->ctl_queued, 0, sizeof a->ctl_queued);
+    a->ctl_queued_count = 0;
+    if (listen(fd, CTL_CLIENT_QUEUE) < 0) {
         fprintf(stderr, "jtsettings: cannot listen on %s: %s\n",
                 path, strerror(errno));
         close(fd);
@@ -9466,7 +9475,8 @@ static int ctl_start(App *a)
 
 static void ctl_cleanup(App *a)
 {
-    ctl_close_client(a);
+    while (a->ctl_client_fd >= 0 || a->ctl_queued_count > 0)
+        ctl_close_client(a);
     if (a->ctl_fd >= 0) {
         /* Another instance may have rebound our path after it was removed.
          * Only unlink when it still refers to the socket we bound. */
@@ -9476,6 +9486,7 @@ static void ctl_cleanup(App *a)
         close(a->ctl_fd);
         a->ctl_fd = -1;
     }
+    a->ctl_queued_count = 0;
 }
 
 /* The XDG portal and the geocoding request live in a GLib main context.  We
@@ -9620,8 +9631,17 @@ static int pump_events(App *a, int timeout_ms)
     }
     if (ctl_idx >= 0 && (pfd[ctl_idx].revents & POLLIN))
         ctl_accept(a);
-    if (ctl_client_idx >= 0 && pfd[ctl_client_idx].revents)
-        ctl_read_client(a);
+    if (ctl_client_idx >= 0 && pfd[ctl_client_idx].revents) {
+        /* If a connection closes, ctl_close_client() promotes a queued one.
+         * poll() did not watch that new fd, so drain every promotion here. */
+        int queued = a->ctl_queued_count;
+        for (int i = 0; i <= queued && a->ctl_client_fd >= 0; i++) {
+            int previous = a->ctl_client_fd;
+            ctl_read_client(a);
+            if (a->ctl_client_fd == previous || a->ctl_client_fd < 0)
+                break;
+        }
+    }
     return 0;
 }
 
