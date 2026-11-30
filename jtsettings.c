@@ -6543,17 +6543,19 @@ typedef struct {
 } RepoLink;
 
 static const RepoLink ABOUT_REPOS[] = {
-    { "JTLab",       "https://github.com/arch-user-sudo/JTLab/activity" },
-    { "jtspeedtest", "https://github.com/arch-user-sudo/jtspeedtest/activity" },
-    { "jtnetworks",  "https://github.com/arch-user-sudo/jtnetworks/activity" },
-    { "jtlabwc",     "https://github.com/arch-user-sudo/jtlabwc/activity" },
-    { "jtupdater",   "https://github.com/arch-user-sudo/jtupdater/activity" },
-    { "jtsettings",  "https://github.com/arch-user-sudo/jtsettings/activity" },
-    { "jtwpi",       "https://github.com/arch-user-sudo/jtwpi/activity" },
-    { "jtpolkit",    "https://github.com/arch-user-sudo/jtpolkit/activity" },
-    { "jtgreeter",   "https://github.com/arch-user-sudo/jtgreeter/activity" },
-    { "jtfiles",     "https://github.com/arch-user-sudo/jtfiles/activity" },
-    { "jtimv",       "https://github.com/arch-user-sudo/jtimv/activity" },
+	{ "JTLab",      "https://github.com/arch-user-sudo/JTLab/activity" },
+	{ "jtspeedtest","https://github.com/arch-user-sudo/jtspeedtest/activity" },
+	{ "jtnetworks", "https://github.com/arch-user-sudo/jtnetworks/activity" },
+	{ "jtlabwc",    "https://github.com/arch-user-sudo/jtlabwc/activity" },
+	{ "jtupdater",  "https://github.com/arch-user-sudo/jtupdater/activity" },
+	{ "jtsettings", "https://github.com/arch-user-sudo/jtsettings/activity" },
+	{ "jtwpi",      "https://github.com/arch-user-sudo/jtwpi/activity" },
+	{ "jtpolkit",	"https://github.com/arch-user-sudo/jtpolkit/activity" },
+	{ "jtgreeter",	"https://github.com/arch-user-sudo/jtgreeter/activity" },
+	{ "jtfiles",	"https://github.com/arch-user-sudo/jtfiles/activity" },
+	{ "jtimv",	"https://github.com/arch-user-sudo/jtimv/activity" },
+	{ "jtportal",	"https://github.com/arch-user-sudo/jtportal/activity" },
+
 
 };
 #define ABOUT_REPO_COUNT ((int)(sizeof ABOUT_REPOS / sizeof ABOUT_REPOS[0]))
