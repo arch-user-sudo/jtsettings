@@ -14,7 +14,8 @@
  * Startup Apps writes ~/.config/jt/startup.conf (read by jtstartup), the
  * new Profile page writes ~/.config/jt/profile.config (read by JTLab), and
  * Appearance writes ~/.config/jt/appearance.conf (read by jtlabwc, jtfiles
- * and jtwpi).  The
+ * and jtwpi).  Default Apps also includes the XDG portal backend, written to
+ * ~/.config/xdg-desktop-portal/portals.conf.  The
  * Profile tab picks the weather location and temperature unit, and chooses a
  * profile photo through the XDG file-chooser portal with a zoom step before
  * the choice is saved.  The left panel mirrors the areas a real settings app
@@ -33,6 +34,7 @@
 #include <cairo/cairo.h>
 #include <pango/pangocairo.h>
 #include <gio/gio.h>
+#include <gio/gdesktopappinfo.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <libsoup/soup.h>
 
@@ -127,13 +129,17 @@ static double WIN_H = DESIGN_H;
 #define STARTUP_MAX     8
 #define STARTUP_CMD_MAX 512
 
-/* Default Apps page: discovered .desktop files and saved selections. */
+/* Default Apps page: discovered .desktop files, shared XDG MIME defaults and
+ * the XDG desktop portal backend shown as one more row on the same page. */
 #define MAX_DESKTOP_APPS 160
 #define APP_ID_MAX       128
 #define APP_NAME_MAX     160
 #define APP_EXEC_MAX     256
 #define APP_MIMES_MAX    1024
-#define DEFAULT_APPS_FILE "defaultapps.conf"
+#define MAX_PORTALS      32
+#define PORTAL_ID_MAX    64
+#define PORTAL_NAME_MAX  128
+#define PORTAL_CONF_REL  "xdg-desktop-portal/portals.conf"
 
 /* Profile page: the file is shared with JTLab, which re-reads it when we send
  * "reload" to its control socket. */
@@ -547,7 +553,7 @@ static const char *PAGE_SUBS[PAGE_COUNT] = {
     "Accent, window borders and frame styling",
     "Every shortcut jtlabwc listens for",
     "Programs launched together with your session",
-    "Handlers for links, files, media and the terminal",
+    "Handlers for links, files, media, portals and the terminal",
     "Pointer, touchpad and keyboard behaviour",
     "Outputs, resolution, refresh rate and scale",
     "Weather location, units and your JTLab avatar",
@@ -697,6 +703,9 @@ static const AppCategory APP_CATEGORIES[] = {
       { "application/pdf" }, 1, "org.pwmt.zathura.desktop", 0 },
 };
 #define APP_CAT_COUNT ((int)(sizeof APP_CATEGORIES / sizeof APP_CATEGORIES[0]))
+/* The portal row is drawn and picked like a default-app row, but it has no
+ * MIME types and uses its own config file. */
+#define DEFAULT_PORTAL_CAT APP_CAT_COUNT
 
 typedef struct {
     char id[APP_ID_MAX];
@@ -708,6 +717,15 @@ typedef struct {
 static DesktopApp g_desktop_apps[MAX_DESKTOP_APPS];
 static int g_desktop_app_count;
 static char g_default_apps[APP_CAT_COUNT][APP_ID_MAX];
+
+typedef struct {
+    char id[PORTAL_ID_MAX];
+    char name[PORTAL_NAME_MAX];
+} PortalChoice;
+
+static PortalChoice g_portal_choices[MAX_PORTALS];
+static int g_portal_count;
+static char g_default_portal[PORTAL_ID_MAX];
 
 /* Profile page state.  g_profile_cfg mirrors ~/.config/jt/profile.config;
  * the search results and pending photo are local to this session. */
@@ -933,11 +951,13 @@ static void keybinds_save(void);
 static void terminal_input_commit(void);
 static void terminal_input_cancel(void);
 
-/* Default app discovery and persistence, defined with the config code. */
+/* Default app discovery and shared XDG persistence, defined with the config code. */
 static void defaultapps_mark_dirty(void);
 static void defaultapps_load(void);
-static void defaultapps_save(void);
 static void defaultapps_choose(int cat, int candidate);
+static void defaultportal_load(void);
+static void defaultportal_selected_name(char *buf, size_t n);
+static int defaultportal_choose(int candidate);
 
 /* System facts shown on the About page. */
 static void sysfacts_init(void);
@@ -4142,7 +4162,6 @@ terminal_input_commit(void)
     terminal_input_cancel();
     g_default_apps[0][0] = '\0';
     keybinds_save();
-    defaultapps_save();
     jtlabwc_reload();
     ui_toast("Default terminal saved");
 }
@@ -4163,13 +4182,6 @@ defaultapps_valid_id(const char *s)
         return 0;
     }
     return 1;
-}
-
-static void
-defaultapps_config_path(char *buf, size_t n)
-{
-    snprintf(buf, n, "%s/.config/jt/%s", user_home(),
-             DEFAULT_APPS_FILE);
 }
 
 static void
@@ -4354,20 +4366,44 @@ defaultapps_candidates(int cat, int *out, int max)
     return n;
 }
 
+/* Defaults live only in the user's XDG mimeapps.list, which is the same
+ * store Nemo, GTK, Qt and every other GIO app use.  No private
+ * defaultapps.conf is consulted, so JT apps and other apps cannot disagree. */
 static void
-defaultapps_query_id(const char *command, char *out, size_t n)
+defaultapps_query_gio(const char *mime, char *out, size_t n)
 {
     out[0] = '\0';
-    FILE *p = popen(command, "r");
-    if (!p)
+    if (!mime || !*mime)
         return;
-    char line[APP_ID_MAX + 64];
-    if (fgets(line, sizeof line, p)) {
-        char *s = startup_trim(line);
-        if (defaultapps_valid_id(s))
-            snprintf(out, n, "%s", s);
+    GAppInfo *info = g_app_info_get_default_for_type(mime, FALSE);
+    if (!info)
+        return;
+    const char *id = g_app_info_get_id(info);
+    if (id && *id)
+        snprintf(out, n, "%s", id);
+    g_object_unref(info);
+}
+
+static int
+defaultapps_set_gio(const char *id, const AppCategory *c)
+{
+    if (!id || !*id || !c || c->mime_count <= 0)
+        return 0;
+    GDesktopAppInfo *info = g_desktop_app_info_new(id);
+    if (!info)
+        return 0;
+
+    int ok = 1;
+    for (int i = 0; i < c->mime_count; i++) {
+        GError *err = NULL;
+        if (!g_app_info_set_as_default_for_type(G_APP_INFO(info),
+                                                c->mimes[i], &err)) {
+            ok = 0;
+            g_clear_error(&err);
+        }
     }
-    pclose(p);
+    g_object_unref(info);
+    return ok;
 }
 
 static void
@@ -4375,73 +4411,35 @@ defaultapps_load(void)
 {
     defaultapps_scan();
     memset(g_default_apps, 0, sizeof g_default_apps);
+    defaultportal_load();
 
     for (int i = 1; i < APP_CAT_COUNT; i++) {
-        if (APP_CATEGORIES[i].mime_count) {
-            char cmd[320];
-            snprintf(cmd, sizeof cmd, "xdg-mime query default %s 2>/dev/null",
-                     APP_CATEGORIES[i].mimes[0]);
-            defaultapps_query_id(cmd, g_default_apps[i],
-                                 sizeof g_default_apps[i]);
-        }
-        if (i == 1) {
-            defaultapps_query_id(
-                "xdg-settings get default-web-browser 2>/dev/null",
-                g_default_apps[i], sizeof g_default_apps[i]);
-        }
+        const AppCategory *c = &APP_CATEGORIES[i];
+        if (c->mime_count)
+            defaultapps_query_gio(c->mimes[0], g_default_apps[i],
+                                  sizeof g_default_apps[i]);
     }
 
-    char path[512];
-    defaultapps_config_path(path, sizeof path);
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return;
-
-    char line[512];
-    while (fgets(line, sizeof line, f)) {
-        char *s = startup_trim(line);
-        if (!*s || *s == '#')
-            continue;
-        char *eq = strchr(s, '=');
-        if (!eq)
-            continue;
-        *eq = '\0';
-        char *key = startup_trim(s);
-        char *value = startup_trim(eq + 1);
-        if (!defaultapps_valid_id(value))
-            continue;
-        for (int i = 0; i < APP_CAT_COUNT; i++) {
-            if (!strcmp(key, APP_CATEGORIES[i].key)) {
-                snprintf(g_default_apps[i], sizeof g_default_apps[i],
-                         "%s", value);
-                break;
-            }
-        }
+    /* xdg-settings used to override the browser through the scheme handler.
+     * GIO stores that in mimeapps.list too, so prefer the scheme value when
+     * it is set; otherwise text/html above is enough. */
+    if (APP_CATEGORIES[1].mime_count > 1) {
+        char browser[APP_ID_MAX];
+        defaultapps_query_gio(APP_CATEGORIES[1].mimes[1], browser,
+                              sizeof browser);
+        if (browser[0])
+            snprintf(g_default_apps[1], sizeof g_default_apps[1],
+                     "%s", browser);
     }
-    fclose(f);
-}
-
-static void
-defaultapps_save(void)
-{
-    char path[512];
-    defaultapps_config_path(path, sizeof path);
-    startup_mkdirs(path);
-
-    FILE *f = fopen(path, "w");
-    if (!f)
-        return;
-    fprintf(f, "# jtsettings default applications\n");
-    fprintf(f, "# Written by jtsettings; XDG handlers are updated live.\n");
-    for (int i = 0; i < APP_CAT_COUNT; i++)
-        if (g_default_apps[i][0])
-            fprintf(f, "%s=%s\n", APP_CATEGORIES[i].key, g_default_apps[i]);
-    fclose(f);
 }
 
 static void
 defaultapps_selected_name(int cat, char *buf, size_t n)
 {
+    if (cat == DEFAULT_PORTAL_CAT) {
+        defaultportal_selected_name(buf, n);
+        return;
+    }
     if (cat < 0 || cat >= APP_CAT_COUNT) {
         snprintf(buf, n, "Not set");
         return;
@@ -4464,6 +4462,12 @@ defaultapps_selected_name(int cat, char *buf, size_t n)
 static void
 defaultapps_choose(int cat, int candidate)
 {
+    if (cat == DEFAULT_PORTAL_CAT) {
+        g_ui.app_picker_open = 0;
+        if (!defaultportal_choose(candidate))
+            defaultapps_mark_dirty();
+        return;
+    }
     if (cat < 0 || cat >= APP_CAT_COUNT)
         return;
 
@@ -4498,42 +4502,341 @@ defaultapps_choose(int cat, int candidate)
         snprintf(g_ui.terminal, sizeof g_ui.terminal, "%s", cmd);
         snprintf(g_default_apps[0], sizeof g_default_apps[0], "%s", id);
         keybinds_save();
-        defaultapps_save();
         jtlabwc_reload();
-        ui_toast("Default apps saved");
+        ui_toast("Default terminal saved");
         defaultapps_mark_dirty();
         return;
     }
 
-    char cmd[1024];
-    size_t used = snprintf(cmd, sizeof cmd, "xdg-mime default %s", id);
-    for (int i = 0; i < APP_CATEGORIES[cat].mime_count &&
-                    used < sizeof cmd; i++)
-        used += (size_t)snprintf(cmd + used, sizeof cmd - used, " %s",
-                                 APP_CATEGORIES[cat].mimes[i]);
-    snprintf(cmd + used, sizeof cmd - used, " >/dev/null 2>&1");
-
-    int ok = system(cmd) == 0;
-    if (cat == 1) {
-        char browser_cmd[512];
-        snprintf(browser_cmd, sizeof browser_cmd,
-                 "xdg-settings set default-web-browser %s >/dev/null 2>&1", id);
-        if (system(browser_cmd) != 0) { }
-    }
-
-    if (!ok) {
+    if (!defaultapps_set_gio(id, &APP_CATEGORIES[cat])) {
         ui_toast("Could not set that default app");
         defaultapps_mark_dirty();
         return;
     }
 
     snprintf(g_default_apps[cat], sizeof g_default_apps[cat], "%s", id);
-    defaultapps_save();
-    ui_toast("Default apps saved");
+    ui_toast("Default app saved to XDG");
     defaultapps_mark_dirty();
 }
 
+/* ------------------------------------------------------------------ */
+/*  Default portal: one more Default Apps row, backed by portals.conf    */
+/* ------------------------------------------------------------------ */
+
+static const char *
+defaultportal_fallback_name(const char *id)
+{
+    static const struct {
+        const char *id;
+        const char *name;
+    } known[] = {
+        { "jt", "JT portal" },
+        { "gtk", "GTK portal" },
+        { "gnome", "GNOME portal" },
+        { "kde", "KDE portal" },
+        { "wlr", "wlroots portal" },
+    };
+    if (!id)
+        return "";
+    for (size_t i = 0; i < sizeof known / sizeof known[0]; i++)
+        if (!strcmp(id, known[i].id))
+            return known[i].name;
+    return id;
+}
+
+static void
+defaultportal_config_path(char *buf, size_t n)
+{
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && xdg[0] == '/')
+        snprintf(buf, n, "%s/%s", xdg, PORTAL_CONF_REL);
+    else
+        snprintf(buf, n, "%s/.config/%s", user_home(), PORTAL_CONF_REL);
+}
+
+static void
+defaultportal_add(const char *id, const char *name)
+{
+    if (!defaultapps_valid_id(id) || g_portal_count >= MAX_PORTALS)
+        return;
+    const char *label = name && *name ? name : defaultportal_fallback_name(id);
+    for (int i = 0; i < g_portal_count; i++) {
+        if (!strcmp(g_portal_choices[i].id, id)) {
+            if (!strcmp(g_portal_choices[i].name,
+                        defaultportal_fallback_name(id)) &&
+                strcmp(label, g_portal_choices[i].name))
+                snprintf(g_portal_choices[i].name,
+                         sizeof g_portal_choices[i].name, "%s", label);
+            return;
+        }
+    }
+    snprintf(g_portal_choices[g_portal_count].id,
+             sizeof g_portal_choices[g_portal_count].id, "%s", id);
+    snprintf(g_portal_choices[g_portal_count].name,
+             sizeof g_portal_choices[g_portal_count].name, "%s", label);
+    g_portal_count++;
+}
+
+static void
+defaultportal_read_default(void)
+{
+    g_default_portal[0] = '\0';
+    char path[1024];
+    defaultportal_config_path(path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return;
+
+    char line[512], section[128] = "";
+    while (fgets(line, sizeof line, f)) {
+        char *s = startup_trim(line);
+        if (*s == '[') {
+            char *close = strchr(s, ']');
+            if (close) {
+                *close = '\0';
+                snprintf(section, sizeof section, "%s", s + 1);
+            }
+            continue;
+        }
+        if (strcmp(section, "preferred"))
+            continue;
+        char *eq = strchr(s, '=');
+        if (!eq)
+            continue;
+        *eq = '\0';
+        char *key = startup_trim(s);
+        char *value = startup_trim(eq + 1);
+        size_t len = strlen(value);
+        if (len >= 2 && ((value[0] == '"' && value[len - 1] == '"') ||
+                         (value[0] == '\'' && value[len - 1] == '\''))) {
+            value[len - 1] = '\0';
+            value++;
+        }
+        if (!strcmp(key, "default") && defaultapps_valid_id(value)) {
+            snprintf(g_default_portal, sizeof g_default_portal,
+                     "%s", value);
+            break;
+        }
+    }
+    fclose(f);
+}
+
+static void
+defaultportal_scan_file(const char *path, const char *id)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        defaultportal_add(id, NULL);
+        return;
+    }
+    char line[512], section[128] = "", name[PORTAL_NAME_MAX] = "";
+    int have_interfaces = 0, non_secret = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *s = startup_trim(line);
+        if (*s == '[') {
+            char *close = strchr(s, ']');
+            if (close) {
+                *close = '\0';
+                snprintf(section, sizeof section, "%s", s + 1);
+            }
+            continue;
+        }
+        if (strcmp(section, "portal"))
+            continue;
+        if (!strncmp(s, "Name=", 5)) {
+            char *value = startup_trim(s + 5);
+            size_t len = strlen(value);
+            if (len >= 2 && ((value[0] == '"' && value[len - 1] == '"') ||
+                             (value[0] == '\'' && value[len - 1] == '\''))) {
+                value[len - 1] = '\0';
+                value++;
+            }
+            snprintf(name, sizeof name, "%s", value);
+        } else if (!strncmp(s, "Interfaces=", 11)) {
+            have_interfaces = 1;
+            char ifaces[512], *save = NULL;
+            snprintf(ifaces, sizeof ifaces, "%s", s + 11);
+            for (char *item = strtok_r(ifaces, ";", &save); item;
+                 item = strtok_r(NULL, ";", &save)) {
+                if (strcmp(startup_trim(item),
+                           "org.freedesktop.impl.portal.Secret"))
+                    non_secret = 1;
+            }
+        }
+    }
+    fclose(f);
+
+    /* Secret-only services such as gnome-keyring are not general desktop
+     * backends, so they do not belong in the default portal picker. */
+    if (have_interfaces && !non_secret)
+        return;
+    defaultportal_add(id, name[0] ? name : NULL);
+}
+
+static void
+defaultportal_scan_dir(const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        size_t len = strlen(de->d_name);
+        if (len <= 7 || strcmp(de->d_name + len - 7, ".portal"))
+            continue;
+        char id[PORTAL_ID_MAX], path[1024];
+        snprintf(id, sizeof id, "%.*s", (int)(len - 7), de->d_name);
+        if (!defaultapps_valid_id(id))
+            continue;
+        snprintf(path, sizeof path, "%s/%s", dir, de->d_name);
+        defaultportal_scan_file(path, id);
+    }
+    closedir(d);
+}
+
+static void
+defaultportal_load(void)
+{
+    g_portal_count = 0;
+    defaultportal_read_default();
+
+    char data[1024];
+    const char *xdg = getenv("XDG_DATA_HOME");
+    if (xdg && xdg[0] == '/')
+        snprintf(data, sizeof data, "%s/xdg-desktop-portal/portals", xdg);
+    else
+        snprintf(data, sizeof data, "%s/.local/share/xdg-desktop-portal/portals",
+                 user_home());
+    defaultportal_scan_dir(data);
+    defaultportal_scan_dir("/usr/local/share/xdg-desktop-portal/portals");
+    defaultportal_scan_dir("/usr/share/xdg-desktop-portal/portals");
+
+    /* Keep a configured backend selectable even when its .portal metadata is
+     * absent, so the current value never disappears from the picker. */
+    if (g_default_portal[0])
+        defaultportal_add(g_default_portal, NULL);
+}
+
+static int
+defaultportal_index(const char *id)
+{
+    if (!id || !*id)
+        return -1;
+    for (int i = 0; i < g_portal_count; i++)
+        if (!strcmp(g_portal_choices[i].id, id))
+            return i;
+    return -1;
+}
+
+static int
+defaultportal_write_config(void)
+{
+    char path[1024], tmp[sizeof path + 4];
+    defaultportal_config_path(path, sizeof path);
+    startup_mkdirs(path);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+
+    FILE *in = fopen(path, "r");
+    FILE *out = fopen(tmp, "w");
+    if (!out) {
+        if (in) fclose(in);
+        return 0;
+    }
+
+    char section[128] = "";
+    int wrote = 0;
+    char line[1024];
+    while (in && fgets(line, sizeof line, in)) {
+        char work[sizeof line], *s;
+        snprintf(work, sizeof work, "%s", line);
+        s = startup_trim(work);
+        if (*s == '[' && strchr(s, ']')) {
+            if (!strcmp(section, "preferred") && !wrote) {
+                fprintf(out, "default=%s\n", g_default_portal);
+                wrote = 1;
+            }
+            char *close = strchr(s, ']');
+            *close = '\0';
+            snprintf(section, sizeof section, "%s", s + 1);
+        } else if (!strcmp(section, "preferred")) {
+            char *eq = strchr(s, '=');
+            if (eq) {
+                *eq = '\0';
+                if (!strcmp(startup_trim(s), "default")) {
+                    fprintf(out, "default=%s\n", g_default_portal);
+                    wrote = 1;
+                    continue;
+                }
+            }
+        }
+        fputs(line, out);
+        if (!strchr(line, '\n'))
+            fputc('\n', out);
+    }
+    if (in)
+        fclose(in);
+
+    if (!wrote) {
+        if (strcmp(section, "preferred"))
+            fprintf(out, "\n[preferred]\n");
+        fprintf(out, "default=%s\n", g_default_portal);
+    }
+    fclose(out);
+
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return 0;
+    }
+    return 1;
+}
+
+static int
+defaultportal_choose(int candidate)
+{
+    if (candidate < 0 || candidate >= g_portal_count)
+        return 0;
+    char previous[PORTAL_ID_MAX];
+    snprintf(previous, sizeof previous, "%s", g_default_portal);
+    snprintf(g_default_portal, sizeof g_default_portal, "%s",
+             g_portal_choices[candidate].id);
+    if (!defaultportal_write_config()) {
+        snprintf(g_default_portal, sizeof g_default_portal, "%s", previous);
+        ui_toast("Could not save default portal");
+        return 0;
+    }
+    g_ui.app_picker_open = 0;
+    ui_toast("Default portal saved");
+    return 1;
+}
+
+static void
+defaultportal_selected_name(char *buf, size_t n)
+{
+    if (!g_default_portal[0]) {
+        snprintf(buf, n, "Not set");
+        return;
+    }
+    int idx = defaultportal_index(g_default_portal);
+    const char *name = idx >= 0 ? g_portal_choices[idx].name
+                                : defaultportal_fallback_name(g_default_portal);
+    snprintf(buf, n, "%s", name);
+}
+
 #define APP_PICKER_MAX_ROWS 10
+
+/* One picker serves both the detected applications and the portal row. */
+static int
+app_picker_count(int cat, int *ids, int max)
+{
+    if (cat == DEFAULT_PORTAL_CAT) {
+        (void)ids;
+        (void)max;
+        return g_portal_count;
+    }
+    if (cat < 0 || cat >= APP_CAT_COUNT)
+        return 0;
+    return defaultapps_candidates(cat, ids, max);
+}
 
 static int
 app_picker_visible_rows(int count, int custom)
@@ -4549,10 +4852,10 @@ static int
 app_picker_scroll_max(void)
 {
     int cat = g_ui.app_picker_cat;
-    if (cat < 0 || cat >= APP_CAT_COUNT)
+    if (cat < 0 || cat > APP_CAT_COUNT)
         return 0;
     int ids[MAX_DESKTOP_APPS];
-    int count = defaultapps_candidates(cat, ids, MAX_DESKTOP_APPS);
+    int count = app_picker_count(cat, ids, MAX_DESKTOP_APPS);
     int visible = app_picker_visible_rows(count, cat == 0);
     int max = count - visible;
     return max > 0 ? max : 0;
@@ -4563,8 +4866,8 @@ app_picker_rect(double *px, double *py, double *pw, double *ph)
 {
     int cat = g_ui.app_picker_cat;
     int ids[MAX_DESKTOP_APPS];
-    int count = (cat >= 0 && cat < APP_CAT_COUNT)
-        ? defaultapps_candidates(cat, ids, MAX_DESKTOP_APPS) : 0;
+    int count = (cat >= 0 && cat <= APP_CAT_COUNT)
+        ? app_picker_count(cat, ids, MAX_DESKTOP_APPS) : 0;
     int rows = app_picker_visible_rows(count, cat == 0);
     if (cat == 0)
         rows++;
@@ -4581,13 +4884,13 @@ paint_app_picker(cairo_t *cr)
     if (!g_ui.app_picker_open)
         return;
     int cat = g_ui.app_picker_cat;
-    if (cat < 0 || cat >= APP_CAT_COUNT) {
+    if (cat < 0 || cat > APP_CAT_COUNT) {
         g_ui.app_picker_open = 0;
         return;
     }
 
     int ids[MAX_DESKTOP_APPS];
-    int count = defaultapps_candidates(cat, ids, MAX_DESKTOP_APPS);
+    int count = app_picker_count(cat, ids, MAX_DESKTOP_APPS);
     int custom = cat == 0;
     int visible = app_picker_visible_rows(count, custom);
     int max_scroll = app_picker_scroll_max();
@@ -4605,9 +4908,14 @@ paint_app_picker(cairo_t *cr)
     cairo_fill(cr);
     paint_card(cr, px, py, pw, ph);
 
-    text_draw(cr, APP_CATEGORIES[cat].label, 16.0, 700, C_FG, 0.98,
+    const char *picker_title = cat == DEFAULT_PORTAL_CAT
+        ? "Default portal" : APP_CATEGORIES[cat].label;
+    const char *picker_hint = cat == DEFAULT_PORTAL_CAT
+        ? "Select a detected XDG portal backend"
+        : "Select a detected application";
+    text_draw(cr, picker_title, 16.0, 700, C_FG, 0.98,
               px + 22.0, py + 18.0, ALIGN_LEFT, 0.0);
-    text_draw(cr, "Select a detected application", 9.5, 400, C_DIM, 0.8,
+    text_draw(cr, picker_hint, 9.5, 400, C_DIM, 0.8,
               px + 22.0, py + 44.0, ALIGN_LEFT, 0.1);
     if (max_scroll > 0) {
         char hint[32];
@@ -4618,7 +4926,9 @@ paint_app_picker(cairo_t *cr)
     }
 
     if (count == 0 && !custom) {
-        text_draw(cr, "No matching applications were found.", 10.0, 400,
+        const char *empty = cat == DEFAULT_PORTAL_CAT
+            ? "No XDG portals were found." : "No matching applications were found.";
+        text_draw(cr, empty, 10.0, 400,
                   C_DIM, 0.85, px + 22.0, py + 84.0, ALIGN_LEFT, 0.1);
     }
 
@@ -4628,11 +4938,22 @@ paint_app_picker(cairo_t *cr)
         if (i >= count)
             continue;
 
-        const DesktopApp *d = &g_desktop_apps[ids[i]];
-        int on = !strcmp(g_default_apps[cat], d->id);
-        if (cat == 0 && !g_default_apps[0][0] &&
-            !strcmp(g_ui.terminal, d->exec))
-            on = 1;
+        const char *choice_name, *choice_id;
+        int on;
+        if (cat == DEFAULT_PORTAL_CAT) {
+            const PortalChoice *p = &g_portal_choices[i];
+            choice_name = p->name;
+            choice_id = p->id;
+            on = !strcmp(g_default_portal, p->id);
+        } else {
+            const DesktopApp *d = &g_desktop_apps[ids[i]];
+            choice_name = d->name;
+            choice_id = d->id;
+            on = !strcmp(g_default_apps[cat], d->id);
+            if (cat == 0 && !g_default_apps[0][0] &&
+                !strcmp(g_ui.terminal, d->exec))
+                on = 1;
+        }
         int idx = add_hit(HIT_APP_PICK, cat, i,
                           px + 16.0, ry, pw - 32.0, 32.0);
         int hot = hit_hover(idx);
@@ -4645,9 +4966,9 @@ paint_app_picker(cairo_t *cr)
         rounded_rect(cr, px + 16.5, ry + 0.5, pw - 33.0, 31.0, 6.5);
         cairo_stroke(cr);
 
-        text_draw(cr, d->name, 10.5, 500, on ? C_ACCENT : C_FG,
+        text_draw(cr, choice_name, 10.5, 500, on ? C_ACCENT : C_FG,
                   on ? 1.0 : 0.92, px + 30.0, ry + 8.0, ALIGN_LEFT, 0.1);
-        text_draw(cr, d->id, 8.5, 400, C_FAINT, 0.75,
+        text_draw(cr, choice_id, 8.5, 400, C_FAINT, 0.75,
                   px + pw - 30.0, ry + 9.0, ALIGN_RIGHT, 0.1);
     }
 
@@ -4960,11 +5281,12 @@ static void page_startup(cairo_t *cr)
 #define DEFAPP_ROW_H  58.0
 #define DEFAPP_GAP    6.0
 #define DEFAPP_NOTE_Y (WIN_H - 54.0)
+#define DEFAPP_ROWS   (APP_CAT_COUNT + 1)
 
 static void defapp_geom(double *top, double *bottom, double *view_h)
 {
     double last_bottom = DEFAPP_TOP +
-        (APP_CAT_COUNT - 1) * (DEFAPP_ROW_H + DEFAPP_GAP) + DEFAPP_ROW_H;
+        (DEFAPP_ROWS - 1) * (DEFAPP_ROW_H + DEFAPP_GAP) + DEFAPP_ROW_H;
     double limit = DEFAPP_NOTE_Y - 8.0;
 
     *top = DEFAPP_TOP;
@@ -4978,15 +5300,15 @@ static double defapp_max_scroll(void)
     defapp_geom(&top, &bottom, &view_h);
     (void)top;
     (void)bottom;
-    double total = APP_CAT_COUNT * DEFAPP_ROW_H +
-                   (APP_CAT_COUNT - 1) * DEFAPP_GAP;
+    double total = DEFAPP_ROWS * DEFAPP_ROW_H +
+                   (DEFAPP_ROWS - 1) * DEFAPP_GAP;
     return total > view_h ? total - view_h : 0.0;
 }
 
 static void page_defaultapps(cairo_t *cr)
 {
     section_label(cr, "DEFAULT APPS", CONTENT_X, 102.0);
-    text_draw(cr, "Choose the applications jtlab and your desktop open by default",
+    text_draw(cr, "Choose the applications and portal jtlab opens by default",
               9.5, 400, C_DIM, 0.75, CONTENT_X, 117.0, ALIGN_LEFT, 0.1);
 
     double field_w = 292.0;
@@ -5062,6 +5384,50 @@ static void page_defaultapps(cairo_t *cr)
         cairo_stroke(cr);
     }
 
+    /* The portal setting is the last row and uses the exact same card and
+     * field treatment as the default-application rows above it. */
+    {
+        double ry = list_top + APP_CAT_COUNT * (DEFAPP_ROW_H + DEFAPP_GAP) -
+                    g_ui.defapp_scroll;
+        if (ry + DEFAPP_ROW_H >= list_top && ry <= list_bottom) {
+            paint_card(cr, CONTENT_X, ry, CONTENT_W, DEFAPP_ROW_H);
+            text_draw(cr, "Default portal", 12.0, 600, C_FG, 0.96,
+                      CONTENT_X + 20.0, ry + 12.0, ALIGN_LEFT, 0.1);
+            text_draw(cr, "XDG desktop portal backend", 8.8, 400, C_DIM, 0.75,
+                      CONTENT_X + 20.0, ry + 33.0, ALIGN_LEFT, 0.1);
+
+            int idx = add_hit(HIT_APP_FIELD, DEFAULT_PORTAL_CAT, 0,
+                              field_x, ry + 11.0, field_w, 36.0);
+            int hot = hit_hover(idx);
+            rgba(cr, C_TRACK, 0.9);
+            rounded_rect(cr, field_x, ry + 11.0, field_w, 36.0, 7.0);
+            cairo_fill(cr);
+            rgba(cr, hot ? C_ACCENT : C_BORDER, hot ? 0.75 : 0.5);
+            cairo_set_line_width(cr, 1.0);
+            rounded_rect(cr, field_x + 0.5, ry + 11.5, field_w - 1.0, 35.0, 6.5);
+            cairo_stroke(cr);
+
+            cairo_save(cr);
+            cairo_rectangle(cr, field_x + 1.0, ry + 12.0,
+                            field_w - 2.0, 34.0);
+            cairo_clip(cr);
+            char name[PORTAL_NAME_MAX + PORTAL_ID_MAX];
+            defaultportal_selected_name(name, sizeof name);
+            text_draw(cr, name, 10.5, 500, C_FG, 0.94,
+                      field_x + 12.0, ry + 20.0, ALIGN_LEFT, 0.1);
+            cairo_restore(cr);
+
+            rgba(cr, C_DIM, 0.85);
+            double cx = field_x + field_w - 18.0;
+            double cy = ry + 29.0;
+            cairo_set_line_width(cr, 1.4);
+            cairo_move_to(cr, cx - 4.0, cy - 2.5);
+            cairo_line_to(cr, cx, cy + 2.0);
+            cairo_line_to(cr, cx + 4.0, cy - 2.5);
+            cairo_stroke(cr);
+        }
+    }
+
     g_hit_clip_top = -1.0;
     g_hit_clip_bottom = -1.0;
     cairo_restore(cr);
@@ -5070,8 +5436,8 @@ static void page_defaultapps(cairo_t *cr)
         double track_x = CONTENT_X + CONTENT_W + 8.0;
         double track_y = list_top + 4.0;
         double track_h = view_h - 8.0;
-        double total_h = APP_CAT_COUNT * DEFAPP_ROW_H +
-                         (APP_CAT_COUNT - 1) * DEFAPP_GAP;
+        double total_h = DEFAPP_ROWS * DEFAPP_ROW_H +
+                         (DEFAPP_ROWS - 1) * DEFAPP_GAP;
         double thumb_h = track_h * (view_h / total_h);
         if (thumb_h < 28.0)
             thumb_h = 28.0;
@@ -5088,9 +5454,10 @@ static void page_defaultapps(cairo_t *cr)
     }
 
     text_wrap(cr,
-        "Defaults are applied through XDG and stored in "
-        "~/.config/jt/defaultapps.conf. The terminal is also written to "
-        "keybinds.conf for Super + Return.",
+        "Defaults are shared XDG MIME handlers in ~/.config/mimeapps.list, "
+        "read and written through GIO so other apps see them too. The portal "
+        "is written to ~/.config/xdg-desktop-portal/portals.conf. The terminal "
+        "is also written to keybinds.conf for Super + Return.",
         8.8, 400, C_FAINT, 0.8, CONTENT_X, DEFAPP_NOTE_Y, CONTENT_W, 2);
 }
 
@@ -8643,8 +9010,8 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard,
             if (sym == XKB_KEY_Page_Down || sym == XKB_KEY_Page_Up) {
                 int cat = g_ui.app_picker_cat;
                 int ids[MAX_DESKTOP_APPS];
-                int count = (cat >= 0 && cat < APP_CAT_COUNT)
-                    ? defaultapps_candidates(cat, ids, MAX_DESKTOP_APPS) : 0;
+                int count = (cat >= 0 && cat <= APP_CAT_COUNT)
+                    ? app_picker_count(cat, ids, MAX_DESKTOP_APPS) : 0;
                 step = app_picker_visible_rows(count, cat == 0);
             }
             int next = g_ui.app_picker_scroll;
@@ -9798,7 +10165,7 @@ static void usage(const char *argv0)
 
 int main(int argc, char **argv)
 {
-    /* ui_init() calls xdg-mime via popen(), and glib_services_init() may
+    /* ui_init() initializes GIO app info, and glib_services_init() may
      * spawn dbus-daemon.  Reset an inherited SIG_IGN before either runs. */
     signal(SIGCHLD, SIG_DFL);
 
