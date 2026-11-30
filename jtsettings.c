@@ -712,6 +712,8 @@ typedef struct {
     char name[APP_NAME_MAX];
     char exec[APP_EXEC_MAX];
     char mimes[APP_MIMES_MAX];
+    char categories[APP_MIMES_MAX];
+    char path[768];
 } DesktopApp;
 
 static DesktopApp g_desktop_apps[MAX_DESKTOP_APPS];
@@ -4208,11 +4210,20 @@ defaultapps_parse_desktop(const char *path, DesktopApp *d)
     if (!f)
         return 0;
 
-    int nodisplay = 0, hidden = 0, type_ok = 0;
+    int nodisplay = 0, hidden = 0, type_ok = 0, in_entry = 0;
     char line[1024];
     while (fgets(line, sizeof line, f)) {
         char *s = startup_trim(line);
-        if (!*s || *s == '#')
+        if (*s == '[') {
+            /* Desktop actions carry their own Name and Exec keys.  Reading
+             * them as the application would make a browser show up as its
+             * last action (e.g. "Open a New Private Window"). */
+            char *close = strchr(s, ']');
+            in_entry = close && close - s - 1 == 13 &&
+                       !strncmp(s + 1, "Desktop Entry", 13);
+            continue;
+        }
+        if (!in_entry || !*s || *s == '#')
             continue;
         char *eq = strchr(s, '=');
         if (!eq)
@@ -4223,10 +4234,14 @@ defaultapps_parse_desktop(const char *path, DesktopApp *d)
 
         if (!strcmp(key, "Name") && *value)
             snprintf(d->name, sizeof d->name, "%s", value);
+        else if (!d->name[0] && !strncmp(key, "Name[", 5) && *value)
+            snprintf(d->name, sizeof d->name, "%s", value);
         else if (!strcmp(key, "Exec") && *value)
             snprintf(d->exec, sizeof d->exec, "%s", value);
         else if (!strcmp(key, "MimeType") && *value)
             snprintf(d->mimes, sizeof d->mimes, "%s", value);
+        else if (!strcmp(key, "Categories") && *value)
+            snprintf(d->categories, sizeof d->categories, "%s", value);
         else if (!strcmp(key, "Type"))
             type_ok = !strcmp(value, "Application");
         else if (!strcmp(key, "NoDisplay"))
@@ -4272,6 +4287,7 @@ defaultapps_scan_dir(const char *dir)
         DesktopApp d;
         memset(&d, 0, sizeof d);
         snprintf(d.id, sizeof d.id, "%s", de->d_name);
+        snprintf(d.path, sizeof d.path, "%s", path);
         if (defaultapps_parse_desktop(path, &d))
             g_desktop_apps[g_desktop_app_count++] = d;
     }
@@ -4284,15 +4300,31 @@ defaultapps_scan(void)
     memset(g_desktop_apps, 0, sizeof g_desktop_apps);
     g_desktop_app_count = 0;
 
-    defaultapps_scan_dir("/usr/local/share/applications");
-    defaultapps_scan_dir("/usr/share/applications");
-
-    const char *home = getenv("HOME");
-    if (home && home[0]) {
-        char dir[512];
+    /* User files are scanned first so a local override wins over a system
+     * desktop entry with the same ID. */
+    const char *home = user_home();
+    const char *data_home = getenv("XDG_DATA_HOME");
+    if (data_home && data_home[0]) {
+        char dir[640];
+        snprintf(dir, sizeof dir, "%s/applications", data_home);
+        defaultapps_scan_dir(dir);
+        snprintf(dir, sizeof dir,
+                 "%s/flatpak/exports/share/applications", data_home);
+        defaultapps_scan_dir(dir);
+    } else if (home && home[0]) {
+        char dir[640];
         snprintf(dir, sizeof dir, "%s/.local/share/applications", home);
         defaultapps_scan_dir(dir);
+        /* Flatpak exports its .desktop files outside XDG_DATA_DIRS on many
+         * systems, so include the per-user export tree as well. */
+        snprintf(dir, sizeof dir,
+                 "%s/.local/share/flatpak/exports/share/applications", home);
+        defaultapps_scan_dir(dir);
     }
+
+    defaultapps_scan_dir("/usr/local/share/applications");
+    defaultapps_scan_dir("/usr/share/applications");
+    defaultapps_scan_dir("/var/lib/flatpak/exports/share/applications");
 
     const char *data_dirs = getenv("XDG_DATA_DIRS");
     if (data_dirs && *data_dirs) {
@@ -4319,6 +4351,28 @@ defaultapps_app_index(const char *id)
     return -1;
 }
 
+/* MimeType and Categories are semicolon-separated lists: match whole
+ * entries, so an app registered only for https does not also claim http as a
+ * substring. */
+static int
+defaultapps_list_has(const char *list, const char *item)
+{
+    if (!list || !item || !*item)
+        return 0;
+    size_t len = strlen(item);
+    for (const char *p = list; *p;) {
+        const char *end = strchr(p, ';');
+        if (!end)
+            end = p + strlen(p);
+        if ((size_t)(end - p) == len && !strncmp(p, item, len))
+            return 1;
+        if (!*end)
+            break;
+        p = end + 1;
+    }
+    return 0;
+}
+
 static int
 defaultapps_matches(int cat, const DesktopApp *d)
 {
@@ -4341,8 +4395,17 @@ defaultapps_matches(int cat, const DesktopApp *d)
         return 0;
     }
 
+    if (cat == 1) {
+        /* Word processors and code editors often register text/html too.
+         * Only offer real browsers in the Web browser picker. */
+        if (!defaultapps_list_has(d->mimes, "x-scheme-handler/http") &&
+            !defaultapps_list_has(d->mimes, "x-scheme-handler/https") &&
+            !defaultapps_list_has(d->categories, "WebBrowser"))
+            return 0;
+    }
+
     for (int i = 0; i < c->mime_count; i++)
-        if (c->mimes[i] && strstr(d->mimes, c->mimes[i]))
+        if (defaultapps_list_has(d->mimes, c->mimes[i]))
             return 1;
     return 0;
 }
@@ -4367,8 +4430,53 @@ defaultapps_candidates(int cat, int *out, int max)
 }
 
 /* Defaults live only in the user's XDG mimeapps.list, which is the same
- * store Nemo, GTK, Qt and every other GIO app use.  No private
- * defaultapps.conf is consulted, so JT apps and other apps cannot disagree. */
+ * store Nemo, GTK, Qt and xdg-open use.  We edit it directly instead of going
+ * through GIO: g_desktop_app_info_new() rejects desktop files whose Exec
+ * begins with an environment assignment (common for GPU switching, e.g.
+ * "DRI_PRIME=1 /usr/bin/zen %u"), which made those browsers unselectable. */
+static void
+mimeapps_path(char *buf, size_t n)
+{
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && xdg[0] == '/')
+        snprintf(buf, n, "%s/mimeapps.list", xdg);
+    else
+        snprintf(buf, n, "%s/.config/mimeapps.list", user_home());
+}
+
+static void
+defaultapps_query_config(const char *mime, char *out, size_t n)
+{
+    out[0] = '\0';
+    if (!mime || !*mime)
+        return;
+    char path[1024];
+    mimeapps_path(path, sizeof path);
+    if (!g_file_test(path, G_FILE_TEST_IS_REGULAR))
+        return;
+
+    GKeyFile *kf = g_key_file_new();
+    GError *err = NULL;
+    if (g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, &err)) {
+        gchar *value = g_key_file_get_string(kf, "Default Applications",
+                                             mime, &err);
+        if (value) {
+            char *semi = strchr(value, ';');
+            if (semi)
+                *semi = '\0';
+            if (defaultapps_valid_id(value))
+                snprintf(out, n, "%s", value);
+        }
+        g_free(value);
+    }
+    if (err)
+        g_clear_error(&err);
+    g_key_file_unref(kf);
+}
+
+/* GIO is only a fallback for defaults we have never written ourselves, such
+ * as a system-wide mimeapps.list entry.  A value written above always wins,
+ * even when GIO cannot load that desktop file. */
 static void
 defaultapps_query_gio(const char *mime, char *out, size_t n)
 {
@@ -4384,26 +4492,195 @@ defaultapps_query_gio(const char *mime, char *out, size_t n)
     g_object_unref(info);
 }
 
-static int
-defaultapps_set_gio(const char *id, const AppCategory *c)
+static void
+defaultapps_user_dir(char *buf, size_t n)
 {
-    if (!id || !*id || !c || c->mime_count <= 0)
-        return 0;
-    GDesktopAppInfo *info = g_desktop_app_info_new(id);
-    if (!info)
-        return 0;
+    const char *data_home = getenv("XDG_DATA_HOME");
+    if (data_home && data_home[0] && data_home[0] == '/')
+        snprintf(buf, n, "%s/applications", data_home);
+    else
+        snprintf(buf, n, "%s/.local/share/applications", user_home());
+}
 
-    int ok = 1;
-    for (int i = 0; i < c->mime_count; i++) {
-        GError *err = NULL;
-        if (!g_app_info_set_as_default_for_type(G_APP_INFO(info),
-                                                c->mimes[i], &err)) {
-            ok = 0;
-            g_clear_error(&err);
-        }
+/* GIO rejects leading NAME=value assignments in Exec, but accepts an explicit
+ * "env" wrapper.  Convert to that form so the intent (e.g. DRI_PRIME=1) is
+ * preserved while the desktop file becomes loadable. */
+static void
+defaultapps_normalize_exec(char *exec)
+{
+    char out[APP_EXEC_MAX];
+    const char *p = exec;
+
+    while (!strncmp(p, "env ", 4)) {
+        p += 4;
+        while (*p == ' ' || *p == '\t')
+            p++;
     }
-    g_object_unref(info);
+
+    const char *assigns = NULL;
+    size_t assigns_len = 0;
+    for (;;) {
+        const char *name = p;
+        while (isalnum((unsigned char)*p) || *p == '_')
+            p++;
+        if (p == name || *p != '=')
+            break;
+        const char *value = p + 1;
+        while (*value && *value != ' ' && *value != '\t')
+            value++;
+        if (!assigns)
+            assigns = name;
+        assigns_len = (size_t)(value - assigns);
+        p = value;
+        while (*p == ' ' || *p == '\t')
+            p++;
+    }
+
+    int n = assigns
+        ? snprintf(out, sizeof out, "env %.*s %s", (int)assigns_len, assigns, p)
+        : snprintf(out, sizeof out, "%s", p);
+    if (n >= 0 && n < (int)sizeof out)
+        snprintf(exec, APP_EXEC_MAX, "%s", out);
+}
+
+/* Many browsers are installed with "Exec=DRI_PRIME=1 ...".  GIO refuses to
+ * load such desktop files, so writing mimeapps.list alone would leave the old
+ * default in effect.  Install a sanitized user copy under the same desktop ID
+ * when the installed file is unusable. */
+static void
+defaultapps_install_user_desktop(const char *id)
+{
+    int idx = defaultapps_app_index(id);
+    if (idx < 0)
+        return;
+    const DesktopApp *d = &g_desktop_apps[idx];
+    if (!d->path[0] || !defaultapps_valid_id(d->id))
+        return;
+    if (g_desktop_app_info_new(d->id))
+        return;
+
+    char dir[640], out[1024];
+    defaultapps_user_dir(dir, sizeof dir);
+    snprintf(out, sizeof out, "%s/%s", dir, d->id);
+    startup_mkdirs(out);
+
+    FILE *in = fopen(d->path, "r");
+    FILE *f = fopen(out, "w");
+    if (!in || !f) {
+        if (in)
+            fclose(in);
+        if (f)
+            fclose(f);
+        return;
+    }
+
+    char line[1024];
+    while (fgets(line, sizeof line, in)) {
+        char raw[1024];
+        snprintf(raw, sizeof raw, "%s", line);
+        char *eq = strchr(raw, '=');
+        if (eq) {
+            *eq = '\0';
+            char *key = startup_trim(raw);
+            if (!strcmp(key, "TryExec"))
+                continue;
+            if (!strcmp(key, "Exec")) {
+                char value[APP_EXEC_MAX];
+                snprintf(value, sizeof value, "%s", startup_trim(eq + 1));
+                defaultapps_normalize_exec(value);
+                fprintf(f, "Exec=%s\n", value);
+                continue;
+            }
+        }
+        fputs(line, f);
+    }
+    fclose(in);
+    fclose(f);
+}
+
+static int
+defaultapps_set_config(const char *id, const AppCategory *c)
+{
+    if (!id || !*id || !c || c->mime_count <= 0 || !defaultapps_valid_id(id))
+        return 0;
+    char path[1024];
+    mimeapps_path(path, sizeof path);
+    startup_mkdirs(path);
+
+    GKeyFile *kf = g_key_file_new();
+    GError *err = NULL;
+    if (g_file_test(path, G_FILE_TEST_IS_REGULAR) &&
+        !g_key_file_load_from_file(kf, path,
+                                   G_KEY_FILE_KEEP_COMMENTS |
+                                   G_KEY_FILE_KEEP_TRANSLATIONS, &err)) {
+        g_clear_error(&err);
+        g_key_file_unref(kf);
+        return 0;
+    }
+
+    for (int i = 0; i < c->mime_count; i++) {
+        const char *mime = c->mimes[i];
+        if (!mime || !*mime)
+            continue;
+        g_key_file_set_string(kf, "Default Applications", mime, id);
+
+        /* GIO also keeps a registration list; mirror it so other apps can
+         * discover the handler the same way they did before. */
+        gsize count = 0;
+        gchar **vals = g_key_file_get_string_list(kf, "Added Associations",
+                                                  mime, &count, NULL);
+        int found = 0;
+        for (gsize j = 0; j < count; j++) {
+            if (vals[j] && !strcmp(vals[j], id)) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            gchar **next = g_new0(gchar *, count + 2);
+            for (gsize j = 0; j < count; j++)
+                next[j] = g_strdup(vals[j]);
+            next[count] = g_strdup(id);
+            g_key_file_set_string_list(kf, "Added Associations", mime,
+                                       (const gchar * const *)next, count + 1);
+            for (gsize j = 0; j <= count; j++)
+                g_free(next[j]);
+            g_free(next);
+        }
+        g_strfreev(vals);
+    }
+
+    int ok = g_key_file_save_to_file(kf, path, &err);
+    if (!ok)
+        g_clear_error(&err);
+    g_key_file_unref(kf);
+    if (ok)
+        defaultapps_install_user_desktop(id);
     return ok;
+}
+
+/* Browsers are registered under text/html and both HTTP scheme handlers;
+ * different tools historically wrote different subsets of those keys. */
+static void
+defaultapps_browser_load(void)
+{
+    const AppCategory *c = &APP_CATEGORIES[1];
+    char id[APP_ID_MAX];
+    for (int i = 0; i < c->mime_count; i++) {
+        defaultapps_query_config(c->mimes[i], id, sizeof id);
+        if (!id[0])
+            defaultapps_query_gio(c->mimes[i], id, sizeof id);
+        if (!id[0])
+            continue;
+        /* Prefer a detected app so the row shows its name instead of a raw
+         * desktop ID; otherwise keep the first explicit value we found. */
+        if (defaultapps_app_index(id) >= 0) {
+            snprintf(g_default_apps[1], sizeof g_default_apps[1], "%s", id);
+            return;
+        }
+        if (!g_default_apps[1][0])
+            snprintf(g_default_apps[1], sizeof g_default_apps[1], "%s", id);
+    }
 }
 
 static void
@@ -4415,21 +4692,17 @@ defaultapps_load(void)
 
     for (int i = 1; i < APP_CAT_COUNT; i++) {
         const AppCategory *c = &APP_CATEGORIES[i];
-        if (c->mime_count)
+        if (!c->mime_count)
+            continue;
+        if (i == 1) {
+            defaultapps_browser_load();
+            continue;
+        }
+        defaultapps_query_config(c->mimes[0], g_default_apps[i],
+                                 sizeof g_default_apps[i]);
+        if (!g_default_apps[i][0])
             defaultapps_query_gio(c->mimes[0], g_default_apps[i],
                                   sizeof g_default_apps[i]);
-    }
-
-    /* xdg-settings used to override the browser through the scheme handler.
-     * GIO stores that in mimeapps.list too, so prefer the scheme value when
-     * it is set; otherwise text/html above is enough. */
-    if (APP_CATEGORIES[1].mime_count > 1) {
-        char browser[APP_ID_MAX];
-        defaultapps_query_gio(APP_CATEGORIES[1].mimes[1], browser,
-                              sizeof browser);
-        if (browser[0])
-            snprintf(g_default_apps[1], sizeof g_default_apps[1],
-                     "%s", browser);
     }
 }
 
@@ -4508,7 +4781,7 @@ defaultapps_choose(int cat, int candidate)
         return;
     }
 
-    if (!defaultapps_set_gio(id, &APP_CATEGORIES[cat])) {
+    if (!defaultapps_set_config(id, &APP_CATEGORIES[cat])) {
         ui_toast("Could not set that default app");
         defaultapps_mark_dirty();
         return;
@@ -5455,7 +5728,7 @@ static void page_defaultapps(cairo_t *cr)
 
     text_wrap(cr,
         "Defaults are shared XDG MIME handlers in ~/.config/mimeapps.list, "
-        "read and written through GIO so other apps see them too. The portal "
+        "read and written directly so other apps see them too. The portal "
         "is written to ~/.config/xdg-desktop-portal/portals.conf. The terminal "
         "is also written to keybinds.conf for Super + Return.",
         8.8, 400, C_FAINT, 0.8, CONTENT_X, DEFAPP_NOTE_Y, CONTENT_W, 2);
