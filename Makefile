@@ -93,6 +93,18 @@ install: jtsettings jtsettingsctl jtstartup
 		$(DESTDIR)$(ICONDIR)/scalable/apps/jtsettings.svg
 	install -Dm644 icons/jtsettings.png \
 		$(DESTDIR)$(ICONDIR)/256x256/apps/jtsettings.png
+	@if [ ! -d $(DESTDIR)/etc/jt ]; then \
+		install -d -m755 $(DESTDIR)/etc/jt; \
+	fi
+	@if [ -f $(DESTDIR)/etc/jt/fonts.conf ]; then \
+		chmod 0666 $(DESTDIR)/etc/jt/fonts.conf; \
+	else \
+		printf '%s\n' \
+			'# jtsettings font configuration' \
+			'# Read by jtsettings; any user may edit this file.' \
+			'font=Liberation' > $(DESTDIR)/etc/jt/fonts.conf; \
+		chmod 0666 $(DESTDIR)/etc/jt/fonts.conf; \
+	fi
 	@if command -v gtk-update-icon-cache >/dev/null 2>&1; then \
 		gtk-update-icon-cache -f -t $(DESTDIR)$(ICONDIR) >/dev/null 2>&1 || true; \
 	fi

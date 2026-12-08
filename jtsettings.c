@@ -14,7 +14,8 @@
  * Startup Apps writes ~/.config/jt/startup.conf (read by jtstartup), the
  * new Profile page writes ~/.config/jt/profile.config (read by JTLab), and
  * Appearance writes ~/.config/jt/appearance.conf (read by jtlabwc, jtfiles
- * and jtwpi).  Default Apps also includes the XDG portal backend, written to
+ * and jtwpi) and the shared interface font to /etc/jt/fonts.conf.
+ * Default Apps also includes the XDG portal backend, written to
  * ~/.config/xdg-desktop-portal/portals.conf.  The
  * Profile tab picks the weather location and temperature unit, and chooses a
  * profile photo through the XDG file-chooser portal with a zoom step before
@@ -122,7 +123,17 @@ static double WIN_H = DESIGN_H;
 #define ABOUT_LINK_GAP    8.0
 #define ABOUT_BOTTOM_PAD  20.0
 
-#define FONT_FAMILY "Liberation"
+#define FONT_FAMILY_DEFAULT "Liberation"
+
+/* The interface font is read from /etc/jt/fonts.conf.  The file is installed
+ * world-writable so any user can change it from the Appearance page. */
+static char g_font_family[128] = FONT_FAMILY_DEFAULT;
+
+/* Pango families offered in the font dropdown. */
+#define FONT_LIST_MAX 256
+#define FONT_NAME_MAX 128
+static char g_font_names[FONT_LIST_MAX][FONT_NAME_MAX];
+static int g_font_name_count;
 
 /* Startup Apps page.  The list is loaded from ~/.config/jt/startup.conf;
  * there are no built-in entries, so a fresh install starts empty. */
@@ -428,6 +439,67 @@ typedef struct {
 static FontEnt g_fonts[FONT_CACHE];
 static int g_font_count;
 
+/* The cached descriptions embed the family, so drop them when it changes. */
+static void font_cache_clear(void)
+{
+    for (int i = 0; i < g_font_count; i++)
+        pango_font_description_free(g_fonts[i].fd);
+    g_font_count = 0;
+}
+
+static void font_family_set(const char *family)
+{
+    if (!family || !*family)
+        return;
+    snprintf(g_font_family, sizeof g_font_family, "%s", family);
+    font_cache_clear();
+}
+
+/* Enumerate Pango families once for the Appearance dropdown. */
+static void font_list_load(void)
+{
+    if (g_font_name_count > 0)
+        return;
+
+    PangoFontMap *fontmap = pango_cairo_font_map_get_default();
+    PangoFontFamily **families = NULL;
+    int n_families = 0;
+    pango_font_map_list_families(fontmap, &families, &n_families);
+
+    for (int i = 0; i < n_families && g_font_name_count < FONT_LIST_MAX; i++) {
+        const char *name = pango_font_family_get_name(families[i]);
+        if (!name || !*name)
+            continue;
+
+        int dup = 0;
+        for (int j = 0; j < g_font_name_count; j++) {
+            if (!strcasecmp(g_font_names[j], name)) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup)
+            continue;
+
+        snprintf(g_font_names[g_font_name_count], FONT_NAME_MAX, "%s", name);
+        g_font_name_count++;
+    }
+    g_free(families);
+
+    /* Case-insensitive insertion sort keeps the menu easy to scan. */
+    for (int i = 1; i < g_font_name_count; i++) {
+        char tmp[FONT_NAME_MAX];
+        snprintf(tmp, sizeof tmp, "%s", g_font_names[i]);
+        int j = i - 1;
+        while (j >= 0 && strcasecmp(g_font_names[j], tmp) > 0) {
+            snprintf(g_font_names[j + 1], FONT_NAME_MAX, "%s",
+                     g_font_names[j]);
+            j--;
+        }
+        snprintf(g_font_names[j + 1], FONT_NAME_MAX, "%s", tmp);
+    }
+}
+
 static PangoFontDescription *font_get(double size, int weight)
 {
     int key = (int)lround(size * 10.0) * 10000 + weight;
@@ -437,7 +509,7 @@ static PangoFontDescription *font_get(double size, int weight)
             return g_fonts[i].fd;
 
     PangoFontDescription *fd = pango_font_description_new();
-    pango_font_description_set_family(fd, FONT_FAMILY);
+    pango_font_description_set_family(fd, g_font_family);
     pango_font_description_set_absolute_size(fd, size * PANGO_SCALE);
     pango_font_description_set_weight(fd, (PangoWeight)weight);
 
@@ -550,7 +622,7 @@ static const char *PAGE_NAMES[PAGE_COUNT] = {
 };
 
 static const char *PAGE_SUBS[PAGE_COUNT] = {
-    "Accent, window borders and frame styling",
+    "Accent, interface font, window borders and frame styling",
     "Every shortcut jtlabwc listens for",
     "Programs launched together with your session",
     "Handlers for links, files, media, portals and the terminal",
@@ -630,7 +702,9 @@ enum {
     HIT_WX_QUERY_FIELD,
     HIT_WX_RESULT,
     HIT_ZOOM_SCRIM,
-    HIT_REPO_LINK
+    HIT_REPO_LINK,
+    HIT_FONT_FIELD,
+    HIT_FONT_PICK
 };
 
 enum {
@@ -831,6 +905,8 @@ typedef struct {
     int app_picker_open;
     int app_picker_cat;
     int app_picker_scroll;
+    int font_picker_open;
+    int font_picker_scroll;
     int disp_scroll;
     double about_scroll;
     int disp_drag;
@@ -947,6 +1023,10 @@ static int appearance_load(void);
 static void appearance_save(void);
 static void appearance_commit(int toggle);
 
+/* The shared interface font lives in /etc/jt/fonts.conf. */
+static int fonts_load(void);
+static int fonts_save(const char *family);
+
 /* The default terminal command lives in ~/.config/jt/keybinds.conf. */
 static int keybinds_load(void);
 static void keybinds_save(void);
@@ -1015,6 +1095,8 @@ static void ui_clear_interaction(void)
     g_ui.pos_layout_valid = 0;
     g_ui.app_picker_open = 0;
     g_ui.app_picker_scroll = 0;
+    g_ui.font_picker_open = 0;
+    g_ui.font_picker_scroll = 0;
     g_ui.disp_drag = -1;
     g_ui.kb_drag = 0;
     g_ui.kb_filter_drag = 0;
@@ -1054,6 +1136,8 @@ static void ui_init(void)
     g_ui.app_picker_open = 0;
     g_ui.app_picker_cat = -1;
     g_ui.app_picker_scroll = 0;
+    g_ui.font_picker_open = 0;
+    g_ui.font_picker_scroll = 0;
     g_ui.disp_scroll = 0;
     g_ui.disp_drag = -1;
     g_ui.disp_drag_ox = 0.0;
@@ -1101,6 +1185,9 @@ static void ui_init(void)
 
     /* Border animation preference, shared with jtlabwc. */
     (void)appearance_load();
+
+    /* Shared interface font chosen on the Appearance page. */
+    (void)fonts_load();
 
     /* Default terminal command; falls back to footclient. */
     (void)keybinds_load();
@@ -3151,6 +3238,70 @@ appearance_config_path(char *buf, size_t n)
              APPEARANCE_DIR, APPEARANCE_FILE);
 }
 
+/* Shared, world-writable interface font.  The Makefile creates this file on
+ * install with mode 0666 so every user can change it without root. */
+#define FONTS_SYSTEM_CONF "/etc/jt/fonts.conf"
+
+/* Read font= (or a bare family name) from the shared file.  Returns 1 when a
+ * family was found and applied. */
+static int
+fonts_load(void)
+{
+    FILE *f = fopen(FONTS_SYSTEM_CONF, "r");
+    if (!f)
+        return 0;
+
+    char line[256];
+    int found = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *s = startup_trim(line);
+        if (!*s || *s == '#')
+            continue;
+
+        char *eq = strchr(s, '=');
+        char *key = "";
+        char *value = s;
+        if (eq) {
+            *eq = '\0';
+            key = startup_trim(s);
+            value = startup_trim(eq + 1);
+        }
+        if (!*value)
+            continue;
+        if (!*key || !strcasecmp(key, "font") ||
+            !strcasecmp(key, "font_family")) {
+            font_family_set(value);
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+/* Write the chosen family and keep the file editable by every user. */
+static int
+fonts_save(const char *family)
+{
+    if (!family || !*family)
+        return 0;
+    if (mkdir("/etc/jt", 0755) != 0 && errno != EEXIST)
+        return 0;
+
+    FILE *f = fopen(FONTS_SYSTEM_CONF, "w");
+    if (!f)
+        return 0;
+    fprintf(f, "# jtsettings font configuration\n");
+    fprintf(f, "# Read by jtsettings; any user may edit this file.\n");
+    fprintf(f, "font=%s\n", family);
+    int ok = ferror(f) == 0;
+    if (fclose(f) != 0)
+        ok = 0;
+    if (ok)
+        chmod(FONTS_SYSTEM_CONF, 0666);
+    return ok;
+}
+
 /* Shared boot flag: only "rainbow=on" and "rainbow=off" are valid. */
 static int
 rainbow_value(const char *s)
@@ -3404,24 +3555,14 @@ static PortalOp *g_portal_op;
 static void
 jtlab_reload(void)
 {
-    const char *rt = getenv("XDG_RUNTIME_DIR");
-    char path[256];
-    snprintf(path, sizeof path, "%s/jtlab-ctl.sock",
-             (rt && *rt) ? rt : "/tmp");
+    app_send("jtlab-ctl.sock", "reload\n");
+}
 
-    struct sockaddr_un addr = { .sun_family = AF_UNIX };
-    if (strlen(path) >= sizeof addr.sun_path)
-        return;
-    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", path);
-
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0)
-        return;
-    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) == 0) {
-        static const char msg[] = "reload\n";
-        (void)!write(fd, msg, sizeof msg - 1);
-    }
-    close(fd);
+/* Ask the bar to re-read /etc/jt/fonts.conf so a font change is live. */
+static void
+jtlab_font_reload(void)
+{
+    app_send("jtlab-ctl.sock", "fonts\n");
 }
 
 static void
@@ -6199,8 +6340,14 @@ static void page_displays(cairo_t *cr)
 /* ------------------------------------------------------------------ */
 
 #define APPEARANCE_TOP           102.0
-#define APPEARANCE_CONTENT_BOTTOM 590.0
-#define APPEARANCE_VIEW_BOTTOM   (WIN_H - 12.0)
+#define APPEARANCE_FONT_CARD_Y   608.0
+#define APPEARANCE_FONT_CARD_H   118.0
+#define APPEARANCE_FONT_FIELD_Y  (APPEARANCE_FONT_CARD_Y + 42.0)
+#define APPEARANCE_FONT_FIELD_H  34.0
+#define APPEARANCE_CONTENT_BOTTOM 790.0
+/* Stop above the footer rule at WIN_H - 30 so scrolled content never draws
+ * underneath the status line. */
+#define APPEARANCE_VIEW_BOTTOM   (WIN_H - 40.0)
 
 static void appearance_geom(double *top, double *bottom, double *view_h)
 {
@@ -6284,6 +6431,51 @@ static void page_appearance(cairo_t *cr)
         "org.gnome.desktop.wm.preferences button-layout with gsettings.",
         8.8, 400, C_FAINT, 0.8, CONTENT_X, wy + wh + 20.0, CONTENT_W, 2);
 
+    section_label(cr, "TYPOGRAPHY", CONTENT_X, 588.0);
+
+    double fy_card = APPEARANCE_FONT_CARD_Y;
+    paint_card(cr, CONTENT_X, fy_card, CONTENT_W, APPEARANCE_FONT_CARD_H);
+
+    text_draw(cr, "Interface font", 12.0, 600, 0xE8E8E8, 0.95,
+              lx, fy_card + 14.0, ALIGN_LEFT, 0.1);
+
+    double fyy = APPEARANCE_FONT_FIELD_Y;
+    int fld = add_hit(HIT_FONT_FIELD, 0, 0, lx, fyy, inner,
+                      APPEARANCE_FONT_FIELD_H);
+    int fhot = hit_hover(fld);
+    int fopen = g_ui.font_picker_open;
+
+    rgba(cr, C_TRACK, fopen || fhot ? 1.0 : 0.9);
+    rounded_rect(cr, lx, fyy, inner, APPEARANCE_FONT_FIELD_H, 8.0);
+    cairo_fill(cr);
+    rgba(cr, fopen ? C_ACCENT : (fhot ? C_ACCENT_HI : C_BORDER),
+         fopen || fhot ? 0.75 : 0.45);
+    cairo_set_line_width(cr, 1.0);
+    rounded_rect(cr, lx + 0.5, fyy + 0.5, inner - 1.0,
+                 APPEARANCE_FONT_FIELD_H - 1.0, 7.5);
+    cairo_stroke(cr);
+
+    text_draw(cr, g_font_family, 11.0, 500, C_FG, 0.96,
+              lx + 12.0, fyy + 9.0, ALIGN_LEFT, 0.1);
+
+    double chevx = lx + inner - 18.0;
+    double chevy = fyy + APPEARANCE_FONT_FIELD_H / 2.0;
+    rgba(cr, fopen ? C_ACCENT : C_DIM, 0.9);
+    cairo_set_line_width(cr, 1.5);
+    cairo_move_to(cr, chevx - 4.0, chevy - 2.0);
+    cairo_line_to(cr, chevx, chevy + 2.0);
+    cairo_line_to(cr, chevx + 4.0, chevy - 2.0);
+    cairo_stroke(cr);
+
+    text_draw(cr, "Saved to /etc/jt/fonts.conf · editable by any user",
+              8.8, 400, C_DIM, 0.8, lx, fy_card + 86.0, ALIGN_LEFT, 0.1);
+
+    text_wrap(cr,
+        "The chosen family applies to jtsettings and JTLab immediately and "
+        "is stored world-writable so it can be shared by every user.",
+        8.8, 400, C_FAINT, 0.8, CONTENT_X,
+        fy_card + APPEARANCE_FONT_CARD_H + 20.0, CONTENT_W, 2);
+
     g_hit_dy = 0.0;
     g_hit_clip_top = -1.0;
     g_hit_clip_bottom = -1.0;
@@ -6310,6 +6502,126 @@ static void page_appearance(cairo_t *cr)
     }
 }
 
+
+/* ---- interface font dropdown ------------------------------------- */
+
+#define FONT_PICKER_ROWS 7
+
+static int font_picker_visible(void)
+{
+    int n = g_font_name_count;
+    if (n > FONT_PICKER_ROWS)
+        n = FONT_PICKER_ROWS;
+    if (n < 1)
+        n = 1;
+    return n;
+}
+
+static int font_picker_max_scroll(void)
+{
+    int max = g_font_name_count - font_picker_visible();
+    return max > 0 ? max : 0;
+}
+
+static void font_picker_rect(double *px, double *py, double *pw, double *ph)
+{
+    int rows = font_picker_visible();
+    *pw = CONTENT_W - 36.0;
+    *px = CONTENT_X + 18.0;
+
+    double field_y = APPEARANCE_FONT_FIELD_Y - g_ui.appearance_scroll;
+    double h = 12.0 + rows * 32.0 + 12.0;
+    double y = field_y + APPEARANCE_FONT_FIELD_H + 6.0;
+    if (y + h > WIN_H - 12.0)
+        y = field_y - h - 6.0;
+    if (y < HEADER_H + 6.0)
+        y = HEADER_H + 6.0;
+
+    *py = y;
+    *ph = h;
+}
+
+static void paint_font_picker(cairo_t *cr)
+{
+    if (!g_ui.font_picker_open)
+        return;
+
+    font_list_load();
+    int max_scroll = font_picker_max_scroll();
+    if (g_ui.font_picker_scroll > max_scroll)
+        g_ui.font_picker_scroll = max_scroll;
+    if (g_ui.font_picker_scroll < 0)
+        g_ui.font_picker_scroll = 0;
+
+    double px, py, pw, ph;
+    font_picker_rect(&px, &py, &pw, &ph);
+
+    g_hit_dx = 0.0;
+    g_hit_dy = 0.0;
+    g_hit_clip_top = -1.0;
+    g_hit_clip_bottom = -1.0;
+    g_hit_clip_left = -1.0;
+    g_hit_clip_right = -1.0;
+
+    /* A soft shadow separates the menu from the card behind it. */
+    rgba(cr, 0x000000, 0.45);
+    rounded_rect(cr, px + 3.0, py + 5.0, pw, ph, 12.0);
+    cairo_fill(cr);
+    paint_card(cr, px, py, pw, ph);
+
+    int rows = font_picker_visible();
+    if (g_font_name_count == 0) {
+        text_draw(cr, "No fonts were found", 10.0, 400, C_DIM, 0.85,
+                  px + 18.0, py + 12.0, ALIGN_LEFT, 0.1);
+        return;
+    }
+    for (int row = 0; row < rows; row++) {
+        int i = g_ui.font_picker_scroll + row;
+        if (i >= g_font_name_count)
+            break;
+
+        double ry = py + 12.0 + row * 32.0;
+        int on = !strcasecmp(g_font_names[i], g_font_family);
+        int idx = add_hit(HIT_FONT_PICK, i, 0, px + 8.0, ry,
+                          pw - 16.0, 28.0);
+        int hot = hit_hover(idx);
+
+        if (on || hot) {
+            rgba(cr, on ? C_ACCENT : C_FG, on ? 0.16 : 0.055);
+            rounded_rect(cr, px + 8.0, ry, pw - 16.0, 28.0, 6.0);
+            cairo_fill(cr);
+        }
+
+        text_draw(cr, g_font_names[i], 10.5, on ? 600 : 500,
+                  on ? C_ACCENT : C_FG, on ? 1.0 : 0.92,
+                  px + 18.0, ry + 6.0, ALIGN_LEFT, 0.1);
+
+        if (on) {
+            rgba(cr, C_ACCENT, 0.95);
+            cairo_arc(cr, px + pw - 20.0, ry + 14.0, 3.6, 0.0, 2.0 * PI);
+            cairo_fill(cr);
+        }
+    }
+
+    if (max_scroll > 0) {
+        double track_x = px + pw - 7.0;
+        double track_y = py + 12.0;
+        double track_h = rows * 32.0;
+        double thumb_h = track_h * (double)rows /
+                         (double)g_font_name_count;
+        if (thumb_h < 16.0)
+            thumb_h = 16.0;
+        double thumb_y = track_y +
+            (track_h - thumb_h) *
+            ((double)g_ui.font_picker_scroll / (double)max_scroll);
+        rgba(cr, C_FG, 0.05);
+        rounded_rect(cr, track_x, track_y, 3.0, track_h, 1.5);
+        cairo_fill(cr);
+        rgba(cr, C_FG, 0.22);
+        rounded_rect(cr, track_x, thumb_y, 3.0, thumb_h, 1.5);
+        cairo_fill(cr);
+    }
+}
 
 static double
 photo_zoom_value(void)
@@ -7002,6 +7314,7 @@ static void paint_content(cairo_t *cr)
     paint_position_editor(cr);
     paint_mode_picker(cr);
     paint_app_picker(cr);
+    paint_font_picker(cr);
 
     /* Painted last so its hits sit above the page's hits in hit_at(). */
     if (g_zoom_open)
@@ -8245,6 +8558,41 @@ static void ui_activate(App *a, int idx)
         g_ui.app_picker_open = 0;
         break;
 
+    case HIT_FONT_FIELD:
+        g_ui.mode_picker_open = 0;
+        g_ui.pos_editor_open = 0;
+        g_ui.app_picker_open = 0;
+        g_ui.font_picker_open = 1;
+        g_ui.font_picker_scroll = 0;
+        font_list_load();
+        for (int i = 0; i < g_font_name_count; i++) {
+            if (!strcasecmp(g_font_names[i], g_font_family)) {
+                g_ui.font_picker_scroll = i - font_picker_visible() / 2;
+                break;
+            }
+        }
+        if (g_ui.font_picker_scroll > font_picker_max_scroll())
+            g_ui.font_picker_scroll = font_picker_max_scroll();
+        if (g_ui.font_picker_scroll < 0)
+            g_ui.font_picker_scroll = 0;
+        g_hit_count = 0;
+        g_ui.hover = -1;
+        g_ui.pressed = -1;
+        break;
+    case HIT_FONT_PICK:
+        if (h->a >= 0 && h->a < g_font_name_count) {
+            const char *pick = g_font_names[h->a];
+            if (fonts_save(pick)) {
+                (void)fonts_load();
+                jtlab_font_reload();
+                ui_toast("Interface font saved");
+            } else {
+                ui_toast("Could not write /etc/jt/fonts.conf");
+            }
+        }
+        g_ui.font_picker_open = 0;
+        break;
+
     case HIT_WX_FIELD:
         g_ui.mode_picker_open = 0;
         g_ui.pos_editor_open = 0;
@@ -8463,6 +8811,13 @@ static void pointer_motion(void *data, struct wl_pointer *pointer,
         return;
     }
 
+    if (g_ui.font_picker_open) {
+        g_ui.hover = hit_at(g_ui.pointer_x, g_ui.pointer_y);
+        a->dirty = 1;
+        update_cursor(a);
+        return;
+    }
+
     if (g_ui.pos_editor_open) {
         if (g_ui.disp_drag >= 0 && g_ui.pos_scale > 0.0) {
             Head *h = head_get(g_ui.disp_drag);
@@ -8661,6 +9016,26 @@ static void pointer_button(void *data, struct wl_pointer *pointer,
                 app_picker_rect(&px, &py, &pw, &ph);
                 if (x < px || x > px + pw || y < py || y > py + ph)
                     g_ui.app_picker_open = 0;
+            }
+        }
+        a->dirty = 1;
+        update_cursor(a);
+        return;
+    }
+
+    if (g_ui.font_picker_open) {
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+            int idx = hit_at(x, y);
+            int handled = 0;
+            if (idx >= 0 && g_hits[idx].kind == HIT_FONT_PICK) {
+                ui_activate(a, idx);
+                handled = 1;
+            }
+            if (!handled) {
+                double px = 0.0, py = 0.0, pw = 0.0, ph = 0.0;
+                font_picker_rect(&px, &py, &pw, &ph);
+                if (x < px || x > px + pw || y < py || y > py + ph)
+                    g_ui.font_picker_open = 0;
             }
         }
         a->dirty = 1;
@@ -8885,6 +9260,26 @@ static void pointer_axis(void *data, struct wl_pointer *pointer,
 
     if (horizontal)
         return;
+
+    /* The open font menu owns the wheel even though it floats over the
+     * Appearance page, so it must run before the page scroll handlers. */
+    if (g_ui.font_picker_open) {
+        int max = font_picker_max_scroll();
+        int next = g_ui.font_picker_scroll +
+                   (int)lround(wl_fixed_to_double(value));
+        if (next < 0)
+            next = 0;
+        if (next > max)
+            next = max;
+        if (next != g_ui.font_picker_scroll) {
+            g_ui.font_picker_scroll = next;
+            g_hit_count = 0;
+            g_ui.hover = -1;
+            g_ui.pressed = -1;
+            a->dirty = 1;
+        }
+        return;
+    }
 
     if (g_ui.pointer_x >= 0.0 && g_ui.pointer_x <= SIDEBAR_W &&
         g_ui.pointer_y >= NAV_TOP && g_ui.pointer_y <= nav_view_bottom()) {
@@ -9300,6 +9695,33 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard,
                 next = max;
             if (next != g_ui.app_picker_scroll) {
                 g_ui.app_picker_scroll = next;
+                g_hit_count = 0;
+                g_ui.hover = -1;
+                g_ui.pressed = -1;
+            }
+        }
+        return;
+    }
+
+    if (g_ui.font_picker_open) {
+        if (sym == XKB_KEY_Escape) {
+            g_ui.font_picker_open = 0;
+        } else if (sym == XKB_KEY_Down || sym == XKB_KEY_Page_Down ||
+                   sym == XKB_KEY_Up || sym == XKB_KEY_Page_Up) {
+            int max = font_picker_max_scroll();
+            int step = (sym == XKB_KEY_Page_Down || sym == XKB_KEY_Page_Up)
+                ? font_picker_visible() : 1;
+            int next = g_ui.font_picker_scroll;
+            if (sym == XKB_KEY_Down || sym == XKB_KEY_Page_Down)
+                next += step;
+            else
+                next -= step;
+            if (next < 0)
+                next = 0;
+            if (next > max)
+                next = max;
+            if (next != g_ui.font_picker_scroll) {
+                g_ui.font_picker_scroll = next;
                 g_hit_count = 0;
                 g_ui.hover = -1;
                 g_ui.pressed = -1;
