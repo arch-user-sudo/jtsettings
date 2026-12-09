@@ -14,7 +14,9 @@
  * Startup Apps writes ~/.config/jt/startup.conf (read by jtstartup), the
  * new Profile page writes ~/.config/jt/profile.config (read by JTLab), and
  * Appearance writes ~/.config/jt/appearance.conf (read by jtlabwc, jtfiles
- * and jtwpi) and the shared interface font to /etc/jt/fonts.conf.
+ * and jtwpi) and the shared interface font to /etc/jt/fonts.conf (read by
+ * jtsettings, JTLab, jtfiles, jtnetworks, jtspeedtest, jtgreeter, jtportal,
+ * jtpolkit, jtwpi, jtimv and jtupdate).
  * Default Apps also includes the XDG portal backend, written to
  * ~/.config/xdg-desktop-portal/portals.conf.  The
  * Profile tab picks the weather location and temperature unit, and chooses a
@@ -3563,6 +3565,62 @@ static void
 jtlab_font_reload(void)
 {
     app_send("jtlab-ctl.sock", "fonts\n");
+}
+
+/* Ask the file manager to re-read /etc/jt/fonts.conf as well. */
+static void
+jtfiles_font_reload(void)
+{
+    app_send("jtfiles-ctl.sock", "fonts\n");
+}
+
+/* And the network panel. */
+static void
+jtnetworks_font_reload(void)
+{
+    app_send("jtnetworks-ctl.sock", "fonts\n");
+}
+
+/* And the speed test window. */
+static void
+jtspeedtest_font_reload(void)
+{
+    app_send("jtspeedtest-ctl.sock", "fonts\n");
+}
+
+/* And the portal chooser/backend. */
+static void
+jtportal_font_reload(void)
+{
+    app_send("xdg-desktop-portal-jt-ctl.sock", "fonts\n");
+}
+
+/* And the polkit authentication agent. */
+static void
+jtpolkit_font_reload(void)
+{
+    app_send("jtpolkit-ctl.sock", "fonts\n");
+}
+
+/* And the desktop icon layer. */
+static void
+jtwpi_font_reload(void)
+{
+    app_send("jtwpi-ctl.sock", "fonts\n");
+}
+
+/* And the image viewer. */
+static void
+jtimv_font_reload(void)
+{
+    app_send("jtimv-ctl.sock", "fonts\n");
+}
+
+/* And the repository updater. */
+static void
+jtupdate_font_reload(void)
+{
+    app_send("jtupdate-ctl.sock", "fonts\n");
 }
 
 static void
@@ -8585,6 +8643,14 @@ static void ui_activate(App *a, int idx)
             if (fonts_save(pick)) {
                 (void)fonts_load();
                 jtlab_font_reload();
+                jtfiles_font_reload();
+                jtnetworks_font_reload();
+                jtspeedtest_font_reload();
+                jtportal_font_reload();
+                jtpolkit_font_reload();
+                jtwpi_font_reload();
+                jtimv_font_reload();
+                jtupdate_font_reload();
                 ui_toast("Interface font saved");
             } else {
                 ui_toast("Could not write /etc/jt/fonts.conf");
