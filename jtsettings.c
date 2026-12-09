@@ -125,7 +125,7 @@ static double WIN_H = DESIGN_H;
 #define ABOUT_LINK_GAP    8.0
 #define ABOUT_BOTTOM_PAD  20.0
 
-#define FONT_FAMILY_DEFAULT "Liberation"
+#define FONT_FAMILY_DEFAULT "Monospace"
 
 /* The interface font is read from /etc/jt/fonts.conf.  The file is installed
  * world-writable so any user can change it from the Appearance page. */
