@@ -4303,6 +4303,73 @@ displays_commit(void)
 #define KEYBINDS_FILE "keybinds.conf"
 #define TERMINAL_DEFAULT "footclient"
 
+static int defaultapps_valid_id(const char *s);
+static void xdg_terminal_save(const char *desktop_id);
+
+static void
+xdg_terminal_config_path(char *buf, size_t n)
+{
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && xdg[0] == '/')
+        snprintf(buf, n, "%s/xdg-terminals.list", xdg);
+    else
+        snprintf(buf, n, "%s/.config/xdg-terminals.list", user_home());
+}
+
+/* Keep the XDG default terminal in sync with the terminal chosen in
+ * jtsettings.  GLib/GIO (and xdg-terminal-exec) use xdg-terminals.list to
+ * decide which terminal runs Terminal=true desktop apps such as nvim. */
+static void
+xdg_terminal_save(const char *desktop_id)
+{
+    if (!desktop_id || !desktop_id[0])
+        return;
+
+    char path[INPUT_PATH_MAX];
+    char tmp[INPUT_PATH_MAX + 8];
+    xdg_terminal_config_path(path, sizeof path);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    startup_mkdirs(path);
+
+    char entries[64][APP_ID_MAX];
+    int n = 0;
+    snprintf(entries[n++], sizeof entries[0], "%s", desktop_id);
+
+    FILE *in = fopen(path, "r");
+    if (in) {
+        char line[256];
+        while (fgets(line, sizeof line, in) && n < 64) {
+            char *s = startup_trim(line);
+            if (!*s || *s == '#')
+                continue;
+            if (!defaultapps_valid_id(s))
+                continue;
+            if (!strcmp(s, desktop_id))
+                continue;
+            int dup = 0;
+            for (int i = 0; i < n; i++)
+                if (!strcmp(entries[i], s)) {
+                    dup = 1;
+                    break;
+                }
+            if (!dup)
+                snprintf(entries[n++], sizeof entries[0], "%s", s);
+        }
+        fclose(in);
+    }
+
+    FILE *f = fopen(tmp, "w");
+    if (!f)
+        return;
+    fprintf(f, "# Default terminal for xdg-terminal-exec / GLib\n");
+    fprintf(f, "# Written by jtsettings.\n");
+    for (int i = 0; i < n; i++)
+        fprintf(f, "%s\n", entries[i]);
+    fclose(f);
+    if (rename(tmp, path) != 0)
+        remove(tmp);
+}
+
 /* Keep this path and the file format in sync with jtlabwc.c. */
 static void
 keybinds_config_path(char *buf, size_t n)
@@ -4371,6 +4438,16 @@ terminal_input_commit(void)
     terminal_input_cancel();
     g_default_apps[0][0] = '\0';
     keybinds_save();
+    /* If the command matches a known desktop app, keep the XDG terminal default
+     * in sync too (used by GIO/xdg-terminal-exec for Terminal=true apps). */
+    for (int i = 0; i < g_desktop_app_count; i++) {
+        const DesktopApp *d = &g_desktop_apps[i];
+        if (d->exec[0] && !strcmp(d->exec, g_ui.terminal)) {
+            snprintf(g_default_apps[0], sizeof g_default_apps[0], "%s", d->id);
+            xdg_terminal_save(d->id);
+            break;
+        }
+    }
     jtlabwc_reload();
     ui_toast("Default terminal saved");
 }
@@ -4982,6 +5059,7 @@ defaultapps_choose(int cat, int candidate)
         snprintf(g_ui.terminal, sizeof g_ui.terminal, "%s", cmd);
         snprintf(g_default_apps[0], sizeof g_default_apps[0], "%s", id);
         keybinds_save();
+        xdg_terminal_save(id);
         jtlabwc_reload();
         ui_toast("Default terminal saved");
         defaultapps_mark_dirty();
