@@ -105,6 +105,17 @@ install: jtsettings jtsettingsctl jtstartup
 			'font=Liberation' > $(DESTDIR)/etc/jt/fonts.conf; \
 		chmod 0666 $(DESTDIR)/etc/jt/fonts.conf; \
 	fi
+	@if [ -f $(DESTDIR)/etc/jt/terminal.conf ]; then \
+		chmod 0666 $(DESTDIR)/etc/jt/terminal.conf; \
+	else \
+		printf '%s\n' \
+			'# jtsettings terminal font configuration' \
+			'# Read by jterm; any user may edit this file.' \
+			'# A fontconfig pattern may be used for font=, e.g. font=Monospace:size=12' \
+			'font=Monospace' \
+			'size=12' > $(DESTDIR)/etc/jt/terminal.conf; \
+		chmod 0666 $(DESTDIR)/etc/jt/terminal.conf; \
+	fi
 	@if command -v gtk-update-icon-cache >/dev/null 2>&1; then \
 		gtk-update-icon-cache -f -t $(DESTDIR)$(ICONDIR) >/dev/null 2>&1 || true; \
 	fi

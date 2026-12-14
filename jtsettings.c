@@ -14,9 +14,11 @@
  * Startup Apps writes ~/.config/jt/startup.conf (read by jtstartup), the
  * new Profile page writes ~/.config/jt/profile.config (read by JTLab), and
  * Appearance writes ~/.config/jt/appearance.conf (read by jtlabwc, jtfiles
- * and jtwpi) and the shared interface font to /etc/jt/fonts.conf (read by
+ * and jtwpi), the shared interface font to /etc/jt/fonts.conf (read by
  * jtsettings, JTLab, jtfiles, jtnetworks, jtspeedtest, jtgreeter, jtportal,
- * jtpolkit, jtwpi, jtimv and jtupdate).
+ * jtpolkit, jtwpi, jtimv and jtupdate) and the terminal font and size to
+ * /etc/jt/terminal.conf (read by jterm, which reloads live over
+ * jterm-ctl.sock when they change; jterm does not read fonts.conf).
  * Default Apps also includes the XDG portal backend, written to
  * ~/.config/xdg-desktop-portal/portals.conf.  The
  * Profile tab picks the weather location and temperature unit, and chooses a
@@ -130,6 +132,19 @@ static double WIN_H = DESIGN_H;
 /* The interface font is read from /etc/jt/fonts.conf.  The file is installed
  * world-writable so any user can change it from the Appearance page. */
 static char g_font_family[128] = FONT_FAMILY_DEFAULT;
+
+/* The terminal font is read from /etc/jt/terminal.conf and only used by
+ * jterm; it never renders this UI.  Like fonts.conf it is installed
+ * world-writable.  jterm does not read fonts.conf: with no entry here it
+ * falls back to Monospace, as this UI does. */
+#define TERMINAL_FONT_FAMILY_DEFAULT "Monospace"
+static char g_terminal_font_family[128] = TERMINAL_FONT_FAMILY_DEFAULT;
+
+/* Terminal font size (points) from the same /etc/jt/terminal.conf. */
+#define TERM_FONT_SIZE_MIN 6.0
+#define TERM_FONT_SIZE_MAX 24.0
+#define TERM_FONT_SIZE_DEFAULT 12.0
+static double g_terminal_font_size = TERM_FONT_SIZE_DEFAULT;
 
 /* Pango families offered in the font dropdown. */
 #define FONT_LIST_MAX 256
@@ -624,7 +639,7 @@ static const char *PAGE_NAMES[PAGE_COUNT] = {
 };
 
 static const char *PAGE_SUBS[PAGE_COUNT] = {
-    "Accent, interface font, window borders and frame styling",
+    "Accent, interface and terminal fonts, window borders and frame styling",
     "Every shortcut jtlabwc listens for",
     "Programs launched together with your session",
     "Handlers for links, files, media, portals and the terminal",
@@ -655,6 +670,7 @@ enum {
     SL_DELAY,
     SL_START_DELAY,
     SL_PHOTO_ZOOM,
+    SL_TERM_FONT_SIZE,
     SL_COUNT
 };
 
@@ -838,6 +854,12 @@ static cairo_surface_t *g_photo_preview;
  * thread; they set this so the Wayland loop repaints. */
 static int g_profile_dirty;
 
+/* Which selector the shared Appearance font dropdown is currently serving. */
+enum {
+    FONT_PICK_INTERFACE,
+    FONT_PICK_TERMINAL
+};
+
 typedef struct {
     int page;
     double t;
@@ -908,6 +930,7 @@ typedef struct {
     int app_picker_cat;
     int app_picker_scroll;
     int font_picker_open;
+    int font_picker_target;
     int font_picker_scroll;
     int disp_scroll;
     double about_scroll;
@@ -1029,6 +1052,10 @@ static void appearance_commit(int toggle);
 static int fonts_load(void);
 static int fonts_save(const char *family);
 
+/* The jterm font lives in /etc/jt/terminal.conf. */
+static int terminal_font_load(void);
+static int terminal_font_save(const char *family, double pt_size);
+
 /* The default terminal command lives in ~/.config/jt/keybinds.conf. */
 static int keybinds_load(void);
 static void keybinds_save(void);
@@ -1098,6 +1125,7 @@ static void ui_clear_interaction(void)
     g_ui.app_picker_open = 0;
     g_ui.app_picker_scroll = 0;
     g_ui.font_picker_open = 0;
+    g_ui.font_picker_target = FONT_PICK_INTERFACE;
     g_ui.font_picker_scroll = 0;
     g_ui.disp_drag = -1;
     g_ui.kb_drag = 0;
@@ -1139,6 +1167,7 @@ static void ui_init(void)
     g_ui.app_picker_cat = -1;
     g_ui.app_picker_scroll = 0;
     g_ui.font_picker_open = 0;
+    g_ui.font_picker_target = FONT_PICK_INTERFACE;
     g_ui.font_picker_scroll = 0;
     g_ui.disp_scroll = 0;
     g_ui.disp_drag = -1;
@@ -1164,6 +1193,9 @@ static void ui_init(void)
     g_ui.sliders[SL_REPEAT] = (45.0 - 15.0) / 65.0;
     g_ui.sliders[SL_DELAY] = (250.0 - 150.0) / 550.0;
     g_ui.sliders[SL_START_DELAY] = 0.0;
+    g_ui.sliders[SL_TERM_FONT_SIZE] =
+        (TERM_FONT_SIZE_DEFAULT - TERM_FONT_SIZE_MIN) /
+        (TERM_FONT_SIZE_MAX - TERM_FONT_SIZE_MIN);
 
     g_ui.segments[SEG_SCROLL] = 0;
     g_ui.segments[SEG_KB_FILTER] = 0;
@@ -1190,6 +1222,10 @@ static void ui_init(void)
 
     /* Shared interface font chosen on the Appearance page. */
     (void)fonts_load();
+
+    /* Terminal font and size chosen on the Appearance page; defaults to
+     * Monospace when /etc/jt/terminal.conf has no entry yet. */
+    (void)terminal_font_load();
 
     /* Default terminal command; falls back to footclient. */
     (void)keybinds_load();
@@ -1911,6 +1947,10 @@ static const char *slider_text(int slider, double t, char *buf, size_t n)
         break;
     case SL_START_DELAY:
         snprintf(buf, n, "%.1f s", 20.0 * t);
+        break;
+    case SL_TERM_FONT_SIZE:
+        snprintf(buf, n, "%.1f pt",
+                 TERM_FONT_SIZE_MIN + t * (TERM_FONT_SIZE_MAX - TERM_FONT_SIZE_MIN));
         break;
     default:
         snprintf(buf, n, "%.0f%%", t * 100.0);
@@ -3427,6 +3467,154 @@ fonts_save(const char *family)
     return ok;
 }
 
+/* Shared, world-writable terminal font for jterm.  The Makefile creates
+ * this file on install with mode 0666 so every user can change it without
+ * root, exactly like /etc/jt/fonts.conf above. */
+#define TERMINAL_SYSTEM_CONF "/etc/jt/terminal.conf"
+
+/* Terminal size <-> Appearance slider conversions.  Sizes are stored in
+ * half-point steps so the file stays tidy (size=12.5, not 12.437). */
+static double
+term_font_size_clamp_step(double pt)
+{
+    if (!(pt >= TERM_FONT_SIZE_MIN))
+        pt = TERM_FONT_SIZE_MIN;
+    if (pt > TERM_FONT_SIZE_MAX)
+        pt = TERM_FONT_SIZE_MAX;
+    return (double)lround(pt * 2.0) / 2.0;
+}
+
+static double
+term_font_size_to_slider(double pt)
+{
+    return (term_font_size_clamp_step(pt) - TERM_FONT_SIZE_MIN) /
+           (TERM_FONT_SIZE_MAX - TERM_FONT_SIZE_MIN);
+}
+
+static double
+term_font_size_from_slider(double t)
+{
+    return term_font_size_clamp_step(
+        TERM_FONT_SIZE_MIN +
+        clampd(t, 0.0, 1.0) * (TERM_FONT_SIZE_MAX - TERM_FONT_SIZE_MIN));
+}
+
+static double
+term_font_size_value(void)
+{
+    return term_font_size_from_slider(g_ui.sliders[SL_TERM_FONT_SIZE]);
+}
+
+/* Read font= and size= from the shared terminal file.  An explicit size=
+ * wins; otherwise a :size= in a hand-edited fontconfig pattern is used;
+ * otherwise the default.  Returns 1 when a family was found and applied.
+ * With no usable entry the terminal font is Monospace, matching jterm. */
+static int
+terminal_font_load(void)
+{
+    snprintf(g_terminal_font_family, sizeof g_terminal_font_family,
+             "%s", TERMINAL_FONT_FAMILY_DEFAULT);
+    g_terminal_font_size = TERM_FONT_SIZE_DEFAULT;
+
+    FILE *f = fopen(TERMINAL_SYSTEM_CONF, "r");
+    if (!f) {
+        g_ui.sliders[SL_TERM_FONT_SIZE] =
+            term_font_size_to_slider(g_terminal_font_size);
+        return 0;
+    }
+
+    char line[256];
+    int found = 0;
+    double size_key = 0.0, pattern_size = 0.0;
+    while (fgets(line, sizeof line, f)) {
+        char *s = startup_trim(line);
+        if (!*s || *s == '#')
+            continue;
+
+        char *eq = strchr(s, '=');
+        char *key = "";
+        char *value = s;
+        if (eq) {
+            *eq = '\0';
+            key = startup_trim(s);
+            value = startup_trim(eq + 1);
+        }
+        if (!*value)
+            continue;
+        if (!*key || !strcasecmp(key, "font") ||
+            !strcasecmp(key, "font_family") ||
+            !strcasecmp(key, "terminal_font")) {
+            /* A hand-edited pattern may carry its own size; the selector
+             * only chooses a family, so split the size off for the slider
+             * and show the bare family in the field. */
+            char *size_suffix = strcasestr(value, ":pixelsize=");
+            int suffix_len = 11;
+            if (!size_suffix) {
+                size_suffix = strcasestr(value, ":size=");
+                suffix_len = 6;
+            }
+            if (size_suffix) {
+                char *endp = NULL;
+                double v = strtod(size_suffix + suffix_len, &endp);
+                if (endp != size_suffix + suffix_len && v > 0)
+                    pattern_size = v;
+                *size_suffix = '\0';
+                value = startup_trim(value);
+            }
+            if (*value) {
+                snprintf(g_terminal_font_family,
+                         sizeof g_terminal_font_family, "%s", value);
+                found = 1;
+            }
+        } else if (!strcasecmp(key, "size") ||
+                   !strcasecmp(key, "font_size") ||
+                   !strcasecmp(key, "terminal_font_size")) {
+            char *endp = NULL;
+            double v = strtod(value, &endp);
+            if (endp != value && v > 0)
+                size_key = v;
+        }
+    }
+    fclose(f);
+
+    if (size_key > 0)
+        g_terminal_font_size = size_key;
+    else if (pattern_size > 0)
+        g_terminal_font_size = pattern_size;
+    g_terminal_font_size = term_font_size_clamp_step(g_terminal_font_size);
+    g_ui.sliders[SL_TERM_FONT_SIZE] =
+        term_font_size_to_slider(g_terminal_font_size);
+    return found;
+}
+
+/* Write the chosen terminal family and size, keeping the file editable by
+ * every user. */
+static int
+terminal_font_save(const char *family, double pt_size)
+{
+    if (!family || !*family)
+        return 0;
+    if (mkdir("/etc/jt", 0755) != 0 && errno != EEXIST)
+        return 0;
+
+    pt_size = term_font_size_clamp_step(pt_size);
+
+    FILE *f = fopen(TERMINAL_SYSTEM_CONF, "w");
+    if (!f)
+        return 0;
+    fprintf(f, "# jtsettings terminal font configuration\n");
+    fprintf(f, "# Read by jterm; any user may edit this file.\n");
+    fprintf(f, "# font= is a fontconfig pattern; size= (points) overrides any :size= in it.\n");
+    fprintf(f, "font=%s\n", family);
+    fprintf(f, "size=%.1f\n", pt_size);
+    int ok = ferror(f) == 0;
+    if (fclose(f) != 0)
+        ok = 0;
+    if (ok)
+        chmod(TERMINAL_SYSTEM_CONF, 0666);
+    return ok;
+}
+
 /* Shared boot flag: only "rainbow=on" and "rainbow=off" are valid. */
 static int
 rainbow_value(const char *s)
@@ -3751,6 +3939,14 @@ static void
 jtlabwc_font_reload(void)
 {
     app_send("jtlabwc-ctl.sock", "fonts\n");
+}
+
+/* And jterm: re-read /etc/jt/terminal.conf and apply font+size to every
+ * open terminal over its control socket. */
+static void
+jterm_font_reload(void)
+{
+    app_send("jterm-ctl.sock", "fonts\n");
 }
 
 
@@ -6608,10 +6804,15 @@ static void page_displays(cairo_t *cr)
 
 #define APPEARANCE_TOP           102.0
 #define APPEARANCE_FONT_CARD_Y   608.0
-#define APPEARANCE_FONT_CARD_H   118.0
+#define APPEARANCE_FONT_CARD_H   184.0
 #define APPEARANCE_FONT_FIELD_Y  (APPEARANCE_FONT_CARD_Y + 42.0)
+#define APPEARANCE_TERM_FONT_FIELD_Y (APPEARANCE_FONT_CARD_Y + 120.0)
 #define APPEARANCE_FONT_FIELD_H  34.0
-#define APPEARANCE_CONTENT_BOTTOM 790.0
+#define APPEARANCE_TERM_SIZE_CARD_Y \
+    (APPEARANCE_FONT_CARD_Y + APPEARANCE_FONT_CARD_H + 80.0)
+#define APPEARANCE_TERM_SIZE_CARD_H 112.0
+#define APPEARANCE_CONTENT_BOTTOM \
+    (APPEARANCE_TERM_SIZE_CARD_Y + APPEARANCE_TERM_SIZE_CARD_H + 64.0)
 /* Stop above the footer rule at WIN_H - 30 so scrolled content never draws
  * underneath the status line. */
 #define APPEARANCE_VIEW_BOTTOM   (WIN_H - 40.0)
@@ -6631,6 +6832,57 @@ static double appearance_max_scroll(void)
     (void)view_h;
     return APPEARANCE_CONTENT_BOTTOM > bottom
                ? APPEARANCE_CONTENT_BOTTOM - bottom : 0.0;
+}
+
+/* The family the open dropdown is choosing between. */
+static const char *
+font_picker_family(void)
+{
+    return g_ui.font_picker_target == FONT_PICK_TERMINAL
+               ? g_terminal_font_family
+               : g_font_family;
+}
+
+/* Document Y of the field the open dropdown hangs from. */
+static double
+font_picker_field_y(void)
+{
+    return g_ui.font_picker_target == FONT_PICK_TERMINAL
+               ? APPEARANCE_TERM_FONT_FIELD_Y
+               : APPEARANCE_FONT_FIELD_Y;
+}
+
+/* One dropdown field in the typography card.  `target` is carried in the
+ * hit's `a` slot so ui_activate() knows which selector was opened. */
+static void
+paint_font_field(cairo_t *cr, double lx, double inner, double y,
+                 const char *family, int is_open, int target)
+{
+    int fld = add_hit(HIT_FONT_FIELD, target, 0, lx, y, inner,
+                      APPEARANCE_FONT_FIELD_H);
+    int fhot = hit_hover(fld);
+
+    rgba(cr, C_TRACK, is_open || fhot ? 1.0 : 0.9);
+    rounded_rect(cr, lx, y, inner, APPEARANCE_FONT_FIELD_H, 8.0);
+    cairo_fill(cr);
+    rgba(cr, is_open ? C_ACCENT : (fhot ? C_ACCENT_HI : C_BORDER),
+         is_open || fhot ? 0.75 : 0.45);
+    cairo_set_line_width(cr, 1.0);
+    rounded_rect(cr, lx + 0.5, y + 0.5, inner - 1.0,
+                 APPEARANCE_FONT_FIELD_H - 1.0, 7.5);
+    cairo_stroke(cr);
+
+    text_draw(cr, family, 11.0, 500, C_FG, 0.96,
+              lx + 12.0, y + 9.0, ALIGN_LEFT, 0.1);
+
+    double chevx = lx + inner - 18.0;
+    double chevy = y + APPEARANCE_FONT_FIELD_H / 2.0;
+    rgba(cr, is_open ? C_ACCENT : C_DIM, 0.9);
+    cairo_set_line_width(cr, 1.5);
+    cairo_move_to(cr, chevx - 4.0, chevy - 2.0);
+    cairo_line_to(cr, chevx, chevy + 2.0);
+    cairo_line_to(cr, chevx + 4.0, chevy - 2.0);
+    cairo_stroke(cr);
 }
 
 static void page_appearance(cairo_t *cr)
@@ -6706,42 +6958,64 @@ static void page_appearance(cairo_t *cr)
     text_draw(cr, "Interface font", 12.0, 600, 0xE8E8E8, 0.95,
               lx, fy_card + 14.0, ALIGN_LEFT, 0.1);
 
-    double fyy = APPEARANCE_FONT_FIELD_Y;
-    int fld = add_hit(HIT_FONT_FIELD, 0, 0, lx, fyy, inner,
-                      APPEARANCE_FONT_FIELD_H);
-    int fhot = hit_hover(fld);
-    int fopen = g_ui.font_picker_open;
+    paint_font_field(cr, lx, inner, APPEARANCE_FONT_FIELD_Y, g_font_family,
+                     g_ui.font_picker_open &&
+                         g_ui.font_picker_target == FONT_PICK_INTERFACE,
+                     FONT_PICK_INTERFACE);
 
-    rgba(cr, C_TRACK, fopen || fhot ? 1.0 : 0.9);
-    rounded_rect(cr, lx, fyy, inner, APPEARANCE_FONT_FIELD_H, 8.0);
-    cairo_fill(cr);
-    rgba(cr, fopen ? C_ACCENT : (fhot ? C_ACCENT_HI : C_BORDER),
-         fopen || fhot ? 0.75 : 0.45);
-    cairo_set_line_width(cr, 1.0);
-    rounded_rect(cr, lx + 0.5, fyy + 0.5, inner - 1.0,
-                 APPEARANCE_FONT_FIELD_H - 1.0, 7.5);
-    cairo_stroke(cr);
+    paint_divider(cr, lx, fy_card + 86.0, inner);
 
-    text_draw(cr, g_font_family, 11.0, 500, C_FG, 0.96,
-              lx + 12.0, fyy + 9.0, ALIGN_LEFT, 0.1);
+    text_draw(cr, "Terminal font", 12.0, 600, 0xE8E8E8, 0.95,
+              lx, fy_card + 96.0, ALIGN_LEFT, 0.1);
 
-    double chevx = lx + inner - 18.0;
-    double chevy = fyy + APPEARANCE_FONT_FIELD_H / 2.0;
-    rgba(cr, fopen ? C_ACCENT : C_DIM, 0.9);
-    cairo_set_line_width(cr, 1.5);
-    cairo_move_to(cr, chevx - 4.0, chevy - 2.0);
-    cairo_line_to(cr, chevx, chevy + 2.0);
-    cairo_line_to(cr, chevx + 4.0, chevy - 2.0);
-    cairo_stroke(cr);
+    paint_font_field(cr, lx, inner, APPEARANCE_TERM_FONT_FIELD_Y,
+                     g_terminal_font_family,
+                     g_ui.font_picker_open &&
+                         g_ui.font_picker_target == FONT_PICK_TERMINAL,
+                     FONT_PICK_TERMINAL);
 
-    text_draw(cr, "Saved to /etc/jt/fonts.conf · editable by any user",
-              8.8, 400, C_DIM, 0.8, lx, fy_card + 86.0, ALIGN_LEFT, 0.1);
+    text_draw(cr, "Interface: /etc/jt/fonts.conf · Terminal: "
+              "/etc/jt/terminal.conf · editable by any user",
+              8.8, 400, C_DIM, 0.8, lx, fy_card + 164.0, ALIGN_LEFT, 0.1);
 
     text_wrap(cr,
-        "The chosen family applies to jtsettings and JTLab immediately and "
-        "is stored world-writable so it can be shared by every user.",
+        "The interface family applies to jtsettings and JTLab immediately. "
+        "The terminal family is read by jterm from /etc/jt/terminal.conf "
+        "and reloads open terminals live; jterm does not read fonts.conf.",
         8.8, 400, C_FAINT, 0.8, CONTENT_X,
         fy_card + APPEARANCE_FONT_CARD_H + 20.0, CONTENT_W, 2);
+
+    section_label(cr, "TERMINAL FONT SIZE", CONTENT_X,
+                  APPEARANCE_TERM_SIZE_CARD_Y - 20.0);
+
+    double ty_card = APPEARANCE_TERM_SIZE_CARD_Y;
+    paint_card(cr, CONTENT_X, ty_card, CONTENT_W,
+               APPEARANCE_TERM_SIZE_CARD_H);
+
+    text_draw(cr, "Terminal font size", 12.0, 600, 0xE8E8E8, 0.95,
+              lx, ty_card + 14.0, ALIGN_LEFT, 0.1);
+
+    {
+        char size_text[32];
+        paint_slider_row(cr, lx, ty_card + 38.0, inner, "Size",
+                         slider_text(SL_TERM_FONT_SIZE,
+                                     g_ui.sliders[SL_TERM_FONT_SIZE],
+                                     size_text, sizeof size_text),
+                         g_ui.sliders[SL_TERM_FONT_SIZE],
+                         SL_TERM_FONT_SIZE);
+    }
+
+    paint_divider(cr, lx, ty_card + 80.0, inner);
+    text_draw(cr, "Saved to /etc/jt/terminal.conf · open terminals update live",
+              8.8, 400, C_DIM, 0.8, lx, ty_card + 90.0, ALIGN_LEFT, 0.1);
+
+    text_wrap(cr,
+        "Releasing the slider writes size= to /etc/jt/terminal.conf and "
+        "tells jterm to re-read it over jterm-ctl.sock, so running "
+        "terminals resize immediately. Any per-terminal Ctrl +/- zoom "
+        "is reset to this size.",
+        8.8, 400, C_FAINT, 0.8, CONTENT_X,
+        ty_card + APPEARANCE_TERM_SIZE_CARD_H + 20.0, CONTENT_W, 2);
 
     g_hit_dy = 0.0;
     g_hit_clip_top = -1.0;
@@ -6770,7 +7044,7 @@ static void page_appearance(cairo_t *cr)
 }
 
 
-/* ---- interface font dropdown ------------------------------------- */
+/* ---- font dropdown (interface and terminal selectors) ------------- */
 
 #define FONT_PICKER_ROWS 7
 
@@ -6796,7 +7070,7 @@ static void font_picker_rect(double *px, double *py, double *pw, double *ph)
     *pw = CONTENT_W - 36.0;
     *px = CONTENT_X + 18.0;
 
-    double field_y = APPEARANCE_FONT_FIELD_Y - g_ui.appearance_scroll;
+    double field_y = font_picker_field_y() - g_ui.appearance_scroll;
     double h = 12.0 + rows * 32.0 + 12.0;
     double y = field_y + APPEARANCE_FONT_FIELD_H + 6.0;
     if (y + h > WIN_H - 12.0)
@@ -6806,6 +7080,32 @@ static void font_picker_rect(double *px, double *py, double *pw, double *ph)
 
     *py = y;
     *ph = h;
+}
+
+/* Open the shared dropdown for one selector, scrolled to its current
+ * family.  Used by both font fields in the typography card. */
+static void
+font_picker_open_for(int target)
+{
+    g_ui.font_picker_target = target == FONT_PICK_TERMINAL
+                                  ? FONT_PICK_TERMINAL
+                                  : FONT_PICK_INTERFACE;
+    g_ui.font_picker_open = 1;
+    g_ui.font_picker_scroll = 0;
+    font_list_load();
+    for (int i = 0; i < g_font_name_count; i++) {
+        if (!strcasecmp(g_font_names[i], font_picker_family())) {
+            g_ui.font_picker_scroll = i - font_picker_visible() / 2;
+            break;
+        }
+    }
+    if (g_ui.font_picker_scroll > font_picker_max_scroll())
+        g_ui.font_picker_scroll = font_picker_max_scroll();
+    if (g_ui.font_picker_scroll < 0)
+        g_ui.font_picker_scroll = 0;
+    g_hit_count = 0;
+    g_ui.hover = -1;
+    g_ui.pressed = -1;
 }
 
 static void paint_font_picker(cairo_t *cr)
@@ -6848,9 +7148,9 @@ static void paint_font_picker(cairo_t *cr)
             break;
 
         double ry = py + 12.0 + row * 32.0;
-        int on = !strcasecmp(g_font_names[i], g_font_family);
-        int idx = add_hit(HIT_FONT_PICK, i, 0, px + 8.0, ry,
-                          pw - 16.0, 28.0);
+        int on = !strcasecmp(g_font_names[i], font_picker_family());
+        int idx = add_hit(HIT_FONT_PICK, i, g_ui.font_picker_target,
+                          px + 8.0, ry, pw - 16.0, 28.0);
         int hot = hit_hover(idx);
 
         if (on || hot) {
@@ -8831,27 +9131,23 @@ static void ui_activate(App *a, int idx)
         g_ui.mode_picker_open = 0;
         g_ui.pos_editor_open = 0;
         g_ui.app_picker_open = 0;
-        g_ui.font_picker_open = 1;
-        g_ui.font_picker_scroll = 0;
-        font_list_load();
-        for (int i = 0; i < g_font_name_count; i++) {
-            if (!strcasecmp(g_font_names[i], g_font_family)) {
-                g_ui.font_picker_scroll = i - font_picker_visible() / 2;
-                break;
-            }
-        }
-        if (g_ui.font_picker_scroll > font_picker_max_scroll())
-            g_ui.font_picker_scroll = font_picker_max_scroll();
-        if (g_ui.font_picker_scroll < 0)
-            g_ui.font_picker_scroll = 0;
-        g_hit_count = 0;
-        g_ui.hover = -1;
-        g_ui.pressed = -1;
+        /* The hit's `a` slot says which selector in the card was clicked. */
+        font_picker_open_for(h->a == FONT_PICK_TERMINAL
+                                 ? FONT_PICK_TERMINAL
+                                 : FONT_PICK_INTERFACE);
         break;
     case HIT_FONT_PICK:
         if (h->a >= 0 && h->a < g_font_name_count) {
             const char *pick = g_font_names[h->a];
-            if (fonts_save(pick)) {
+            if (h->b == FONT_PICK_TERMINAL) {
+                if (terminal_font_save(pick, g_terminal_font_size)) {
+                    (void)terminal_font_load();
+                    jterm_font_reload();
+                    ui_toast("Terminal font saved");
+                } else {
+                    ui_toast("Could not write /etc/jt/terminal.conf");
+                }
+            } else if (fonts_save(pick)) {
                 (void)fonts_load();
                 jtlab_font_reload();
                 jtfiles_font_reload();
@@ -9478,6 +9774,16 @@ static void pointer_button(void *data, struct wl_pointer *pointer,
                 g_profile_cfg.zoom = photo_zoom_value();
                 profile_save();
                 ui_toast("Profile zoom saved");
+            } else if (g_hits[pressed].a == SL_TERM_FONT_SIZE) {
+                g_terminal_font_size = term_font_size_value();
+                if (terminal_font_save(g_terminal_font_family,
+                                       g_terminal_font_size)) {
+                    (void)terminal_font_load();
+                    jterm_font_reload();
+                    ui_toast("Terminal font size saved");
+                } else {
+                    ui_toast("Could not write /etc/jt/terminal.conf");
+                }
             }
         }
         g_ui.pressed = -1;
