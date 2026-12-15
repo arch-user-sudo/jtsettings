@@ -14,7 +14,12 @@
  * Startup Apps writes ~/.config/jt/startup.conf (read by jtstartup), the
  * new Profile page writes ~/.config/jt/profile.config (read by JTLab), and
  * Appearance writes ~/.config/jt/appearance.conf (read by jtlabwc, jtfiles
- * and jtwpi), the shared interface font to /etc/jt/fonts.conf (read by
+ * and jtwpi), Displays writes the output position, resolution, frame
+ * rate, orientation and scale to position.conf, resolution.conf,
+ * framerate.conf, orientation.conf and scaling.conf, and the fullscreen
+ * tearing switch to fstearing.conf (all read by jtlabwc), the shared
+ * interface font to
+ * /etc/jt/fonts.conf (read by
  * jtsettings, JTLab, jtfiles, jtnetworks, jtspeedtest, jtgreeter, jtportal,
  * jtpolkit, jtwpi, jtimv and jtupdate) and the terminal font and size to
  * /etc/jt/terminal.conf (read by jterm, which reloads live over
@@ -108,6 +113,11 @@ static double WIN_H = DESIGN_H;
 #define DISPLAY_VIEW_BOTTOM (DISPLAY_BTN_Y - 10.0)
 #define DISPLAY_CARD_H      224.0
 #define DISPLAY_CARD_PITCH  238.0
+/* The fullscreen tearing toggle sits in the same scrolling viewport,
+ * below the output cards, and is always shown (it is a compositor-wide
+ * setting, not a per-output one). */
+#define DISPLAY_TEARING_CARD_H   92.0
+#define DISPLAY_TEARING_CARD_GAP 14.0
 #define DISP_HCONTENT_W     (DESIGN_W - CONTENT_X - 36.0)
 /* The horizontal scrollbar lives inside every card, inset from its edges. */
 #define DISP_HSCROLL_PAD    18.0
@@ -644,7 +654,7 @@ static const char *PAGE_SUBS[PAGE_COUNT] = {
     "Programs launched together with your session",
     "Handlers for links, files, media, portals and the terminal",
     "Pointer, touchpad and keyboard behaviour",
-    "Outputs, resolution, refresh rate and scale",
+    "Outputs, resolution, refresh rate, scale and tearing",
     "Weather location, units and your JTLab avatar",
     "Version and build information",
 };
@@ -661,6 +671,7 @@ enum {
     TOG_BORDER_ANIM,
     TOG_WINDOW_BUTTONS,
     TOG_RAINBOW,
+    TOG_FULLSCREEN_TEARING,
     TOG_COUNT
 };
 
@@ -712,6 +723,9 @@ enum {
     HIT_DISP_ORIENT,
     HIT_DISP_ENABLE,
     HIT_DISP_PRIMARY,
+    /* Inside the HIT_DISP_RES..HIT_DISP_MODE range so add_hit() clips it
+     * to the scrolling display viewport like the other card controls. */
+    HIT_DISP_TEARING,
     HIT_DISP_MODE,
     HIT_APP_FIELD,
     HIT_APP_PICK,
@@ -1048,6 +1062,14 @@ static int appearance_load(void);
 static void appearance_save(void);
 static void appearance_commit(int toggle);
 
+/* Fullscreen tearing lives in ~/.config/jt/fstearing.conf and per-output
+ * scales in ~/.config/jt/scaling.conf; both are read by jtlabwc at startup
+ * and on reload. */
+static int tearing_load(void);
+static void tearing_save(void);
+static void tearing_commit(void);
+static void scaling_save(void);
+
 /* The shared interface font lives in /etc/jt/fonts.conf. */
 static int fonts_load(void);
 static int fonts_save(const char *family);
@@ -1188,6 +1210,9 @@ static void ui_init(void)
     g_ui.toggles[TOG_BORDER_ANIM] = 0;
     g_ui.toggles[TOG_WINDOW_BUTTONS] = 1;
     g_ui.toggles[TOG_RAINBOW] = 0;
+    /* Matches jtlabwc's default: fullscreen tearing is off unless a saved
+     * fstearing.conf says otherwise (see tearing_load() below). */
+    g_ui.toggles[TOG_FULLSCREEN_TEARING] = 0;
 
     g_ui.sliders[SL_POINTER] = 0.52;
     g_ui.sliders[SL_REPEAT] = (45.0 - 15.0) / 65.0;
@@ -1219,6 +1244,9 @@ static void ui_init(void)
 
     /* Border animation preference, shared with jtlabwc. */
     (void)appearance_load();
+
+    /* Fullscreen tearing preference, shared with jtlabwc. */
+    (void)tearing_load();
 
     /* Shared interface font chosen on the Appearance page. */
     (void)fonts_load();
@@ -1609,11 +1637,11 @@ static void section_label(cairo_t *cr, const char *text, double x, double y)
               x, y, ALIGN_LEFT, 1.6);
 }
 
-static void paint_toggle_row(cairo_t *cr, double x, double y, double w,
-                             const char *label, const char *desc,
-                             int on, int toggle_id)
+static void paint_toggle_row_ex(cairo_t *cr, double x, double y, double w,
+                                const char *label, const char *desc,
+                                int on, int toggle_id, int kind)
 {
-    int idx = add_hit(HIT_TOGGLE, toggle_id, 0, x, y - 4.0, w, 40.0);
+    int idx = add_hit(kind, toggle_id, 0, x, y - 4.0, w, 40.0);
     int hot = hit_hover(idx);
 
     text_draw(cr, label, 12.0, 600, hot ? C_FG : 0xD8D8D8, 0.96,
@@ -1642,6 +1670,13 @@ static void paint_toggle_row(cairo_t *cr, double x, double y, double w,
     rgba(cr, on ? C_ON_ACCENT : C_DIM, on ? 1.0 : 0.75);
     cairo_arc(cr, kx, ty + th / 2.0, 6.4, 0.0, 2.0 * PI);
     cairo_fill(cr);
+}
+
+static void paint_toggle_row(cairo_t *cr, double x, double y, double w,
+                             const char *label, const char *desc,
+                             int on, int toggle_id)
+{
+    paint_toggle_row_ex(cr, x, y, w, label, desc, on, toggle_id, HIT_TOGGLE);
 }
 
 static void paint_slider_row(cairo_t *cr, double x, double y, double w,
@@ -4583,22 +4618,36 @@ glib_services_cleanup(void)
     }
 }
 
-#define DISPLAYS_FILE "displays.conf"
+/* Keep these paths and formats in sync with jtlabwc.c.  A successful Apply
+ * writes one file per persisted display setting (position, resolution,
+ * frame rate and orientation here, plus scaling below) so jtlabwc can
+ * restore them on the next boot, and on hotplug, without
+ * wlr-output-management. */
 static void
-displays_config_path(char *buf, size_t n)
+jt_displays_path(char *buf, size_t n, const char *file)
 {
-    snprintf(buf, n, "%s/.config/jt/%s", user_home(), DISPLAYS_FILE);
+    snprintf(buf, n, "%s/.config/jt/%s", user_home(), file);
 }
-static void
-displays_save(void)
+
+static FILE *
+jt_displays_open(const char *file, const char *title, char *path, size_t n)
 {
-    char path[256];
-    displays_config_path(path, sizeof path);
+    jt_displays_path(path, n, file);
     startup_mkdirs(path);
     FILE *f = fopen(path, "w");
-    if (!f) return;
-    fprintf(f, "# jtsettings displays configuration\n");
+    if (!f) return NULL;
+    fprintf(f, "# jtsettings %s configuration\n", title);
     fprintf(f, "# Written by jtsettings, read by jtlabwc.\n");
+    return f;
+}
+
+static void
+position_save(void)
+{
+    char path[INPUT_PATH_MAX];
+    FILE *f = jt_displays_open("position.conf", "display position", path,
+                               sizeof path);
+    if (!f) return;
     for (int i = 0; i < MAX_HEADS; i++) {
         const Head *h = &g_heads[i];
         if (!h->used || !h->name[0])
@@ -4607,12 +4656,210 @@ displays_save(void)
     }
     fclose(f);
 }
+
+static void
+resolution_save(void)
+{
+    char path[INPUT_PATH_MAX];
+    FILE *f = jt_displays_open("resolution.conf", "display resolution", path,
+                               sizeof path);
+    if (!f) return;
+    for (int i = 0; i < MAX_HEADS; i++) {
+        const Head *h = &g_heads[i];
+        if (!h->used || !h->name[0] || !head_mode_valid(h))
+            continue;
+        const HeadMode *m = &h->modes[h->p_mode];
+        fprintf(f, "output=%s,width=%d,height=%d\n", h->name, m->width,
+                m->height);
+    }
+    fclose(f);
+}
+
+/* Refresh rates are written in Hz, without needless trailing zeros. */
+static void
+format_hz(char *buf, size_t n, int32_t refresh_mhz)
+{
+    snprintf(buf, n, "%.3f", refresh_mhz / 1000.0);
+    char *dot = strchr(buf, '.');
+    if (dot) {
+        char *end = buf + strlen(buf) - 1;
+        while (end > dot && *end == '0')
+            *end-- = '\0';
+        if (end == dot)
+            *end = '\0';
+    }
+}
+
+static void
+framerate_save(void)
+{
+    char path[INPUT_PATH_MAX];
+    FILE *f = jt_displays_open("framerate.conf", "display frame rate", path,
+                               sizeof path);
+    if (!f) return;
+    for (int i = 0; i < MAX_HEADS; i++) {
+        const Head *h = &g_heads[i];
+        if (!h->used || !h->name[0] || !head_mode_valid(h))
+            continue;
+        char hz[32];
+        format_hz(hz, sizeof hz, h->modes[h->p_mode].refresh);
+        fprintf(f, "output=%s,refresh=%s\n", h->name, hz);
+    }
+    fclose(f);
+}
+
+static void
+orientation_save(void)
+{
+    char path[INPUT_PATH_MAX];
+    FILE *f = jt_displays_open("orientation.conf", "display orientation",
+                               path, sizeof path);
+    if (!f) return;
+    for (int i = 0; i < MAX_HEADS; i++) {
+        const Head *h = &g_heads[i];
+        if (!h->used || !h->name[0])
+            continue;
+        /* The word is for readability; transform= is the exact value
+         * (portrait can be 90 or 270 degrees) and wins when both exist. */
+        const char *word =
+            (h->p_transform == 1 || h->p_transform == 3) ? "portrait"
+                                                         : "landscape";
+        fprintf(f, "output=%s,orientation=%s,transform=%d\n", h->name, word,
+                h->p_transform);
+    }
+    fclose(f);
+}
+/* Per-output scales, written by the same successful Apply as the files
+ * above. */
+#define SCALING_FILE "scaling.conf"
+/* The fullscreen tearing file is spelled "fstearing.conf" on purpose. */
+#define TEARING_FILE "fstearing.conf"
+
+static void
+scaling_config_path(char *buf, size_t n)
+{
+    snprintf(buf, n, "%s/.config/jt/%s", user_home(), SCALING_FILE);
+}
+
+static void
+scaling_save(void)
+{
+    char path[INPUT_PATH_MAX];
+    scaling_config_path(path, sizeof path);
+    startup_mkdirs(path);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "# jtsettings scaling configuration\n");
+    fprintf(f, "# Written by jtsettings, read by jtlabwc.\n");
+    for (int i = 0; i < MAX_HEADS; i++) {
+        const Head *h = &g_heads[i];
+        if (!h->used || !h->name[0])
+            continue;
+        double scale = h->p_scale > 0.0 ? h->p_scale
+                       : h->scale > 0.0   ? h->scale
+                                          : 1.0;
+        fprintf(f, "output=%s,scale=%.2f\n", h->name, scale);
+    }
+    fclose(f);
+}
+
+static void
+tearing_config_path(char *buf, size_t n)
+{
+    snprintf(buf, n, "%s/.config/jt/%s", user_home(), TEARING_FILE);
+}
+
+/* Fullscreen tearing is a single compositor-wide switch.  With no file the
+ * switch starts off, matching jtlabwc's default. */
+static int
+tearing_load(void)
+{
+    g_ui.toggles[TOG_FULLSCREEN_TEARING] = 0;
+
+    char path[INPUT_PATH_MAX];
+    tearing_config_path(path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+
+    int loaded = 0;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        char *s = startup_trim(line);
+        if (!*s || *s == '#')
+            continue;
+        char *key = "";
+        char *value = s;
+        char *eq = strchr(s, '=');
+        if (eq) {
+            *eq = '\0';
+            key = startup_trim(s);
+            value = startup_trim(eq + 1);
+        }
+        if (!*value)
+            continue;
+        if (*key && strcasecmp(key, "fullscreen_tearing") &&
+            strcasecmp(key, "fstearing") &&
+            strcasecmp(key, "tearing") &&
+            strcasecmp(key, "allow_tearing"))
+            continue;
+        if (!strcasecmp(value, "true") || !strcasecmp(value, "on") ||
+            !strcasecmp(value, "yes") || !strcmp(value, "1")) {
+            g_ui.toggles[TOG_FULLSCREEN_TEARING] = 1;
+            loaded = 1;
+        } else if (!strcasecmp(value, "false") ||
+                   !strcasecmp(value, "off") ||
+                   !strcasecmp(value, "no") || !strcmp(value, "0")) {
+            g_ui.toggles[TOG_FULLSCREEN_TEARING] = 0;
+            loaded = 1;
+        }
+    }
+    fclose(f);
+    return loaded;
+}
+
+static void
+tearing_save(void)
+{
+    char path[INPUT_PATH_MAX];
+    tearing_config_path(path, sizeof path);
+    startup_mkdirs(path);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "# jtsettings fullscreen tearing configuration\n");
+    fprintf(f, "# Written by jtsettings, read by jtlabwc.\n");
+    fprintf(f, "fullscreen_tearing=%s\n",
+            g_ui.toggles[TOG_FULLSCREEN_TEARING] ? "true" : "false");
+    fclose(f);
+}
+
+/* The toggle applies on the fly: save the file, then ask jtlabwc to re-read
+ * its configuration over the control socket.  A missing compositor is not an
+ * error; the saved file takes effect at the next session start. */
+static void
+tearing_commit(void)
+{
+    tearing_save();
+    jtlabwc_reload();
+    ui_toast(g_ui.toggles[TOG_FULLSCREEN_TEARING]
+                 ? "Fullscreen tearing enabled"
+                 : "Fullscreen tearing disabled");
+}
+
 static void
 displays_commit(void)
 {
     /* Configuration is already live through wlr-output-management; the
-     * config file only preserves output positions across restarts. */
-    displays_save();
+     * config files only preserve it (position, resolution, frame rate,
+     * orientation and scale, one file each) across restarts.  Reloading
+     * afterwards makes jtlabwc re-read those files; for the values just
+     * applied that is a no-op, but it keeps the files and the compositor
+     * in sync. */
+    position_save();
+    resolution_save();
+    framerate_save();
+    orientation_save();
+    scaling_save();
+    jtlabwc_reload();
 }
 
 /* ------------------------------------------------------------------ */
@@ -6580,6 +6827,20 @@ static void disp_hclamp(void)
         g_ui.disp_hscroll = max;
 }
 
+/* Vertical scroll range of the displays viewport: one slot per output (the
+ * placeholder card when there are none), then the tearing card below them. */
+static int disp_max_scroll(void)
+{
+    int slots = head_count();
+    if (slots < 1)
+        slots = 1;
+    double bottom = 122.0 + (slots - 1) * DISPLAY_CARD_PITCH +
+                    DISPLAY_CARD_H + DISPLAY_TEARING_CARD_GAP +
+                    DISPLAY_TEARING_CARD_H;
+    int max_scroll = (int)(bottom - DISPLAY_VIEW_BOTTOM);
+    return max_scroll > 0 ? max_scroll : 0;
+}
+
 /* Each output card carries its own horizontal scrollbar, inset from both
  * edges so it lines up with the preview and control columns. */
 static void paint_disp_hscroll(cairo_t *cr, double y)
@@ -6712,6 +6973,24 @@ static void display_card(cairo_t *cr, int idx, double y, double sx)
     paint_disp_hscroll(cr, y);
 }
 
+/* Compositor-wide fullscreen tearing switch, below the output cards.  Uses
+ * HIT_DISP_TEARING (not HIT_TOGGLE) so add_hit() clips it to the scrolling
+ * viewport with the other display controls. */
+static void display_tearing_card(cairo_t *cr, double y)
+{
+    paint_card(cr, CONTENT_X, y, CONTENT_W, DISPLAY_TEARING_CARD_H);
+    double lx = CONTENT_X + 18.0;
+    double inner = CONTENT_W - 36.0;
+    paint_toggle_row_ex(cr, lx, y + 20.0, inner, "Fullscreen tearing",
+                        "Allow tearing in fullscreen windows to reduce latency",
+                        g_ui.toggles[TOG_FULLSCREEN_TEARING],
+                        TOG_FULLSCREEN_TEARING, HIT_DISP_TEARING);
+    text_wrap(cr,
+        "Saved to ~/.config/jt/fstearing.conf and applied by jtlabwc "
+        "immediately.",
+        8.8, 400, C_FAINT, 0.8, lx, y + 62.0, inner, 1);
+}
+
 static void page_displays(cairo_t *cr)
 {
     section_label(cr, "OUTPUTS", CONTENT_X, 102.0);
@@ -6721,9 +7000,7 @@ static void page_displays(cairo_t *cr)
     double btn_y = DISPLAY_BTN_Y;
     double view_top = DISPLAY_VIEW_TOP;
     double view_bottom = DISPLAY_VIEW_BOTTOM;
-    int max_scroll = (int)(n * DISPLAY_CARD_PITCH - (view_bottom - view_top));
-    if (max_scroll < 0)
-        max_scroll = 0;
+    int max_scroll = disp_max_scroll();
     if (g_ui.disp_scroll > max_scroll)
         g_ui.disp_scroll = max_scroll;
     if (g_ui.disp_scroll < 0)
@@ -6754,6 +7031,10 @@ static void page_displays(cairo_t *cr)
                   "Display detection needs a compositor that supports it.",
             9.5, 400, C_DIM, 0.85,
             CONTENT_X + 24.0, 186.0, CONTENT_W - 48.0, 2);
+        /* The tearing switch is compositor-wide, so it stays available
+         * even when no outputs were detected. */
+        display_tearing_card(cr, 122.0 + DISPLAY_CARD_PITCH -
+                                   g_ui.disp_scroll);
     } else {
         cairo_save(cr);
         cairo_rectangle(cr, CONTENT_X, view_top, CONTENT_W,
@@ -6778,6 +7059,12 @@ static void page_displays(cairo_t *cr)
             display_card(cr, i, y, sx);
         }
 
+        double tearing_y = 122.0 + ord * DISPLAY_CARD_PITCH -
+                           g_ui.disp_scroll;
+        if (tearing_y + DISPLAY_TEARING_CARD_H >= view_top &&
+            tearing_y <= view_bottom)
+            display_tearing_card(cr, tearing_y);
+
         g_hit_dx = 0.0;
         g_hit_clip_left = -1.0;
         g_hit_clip_right = -1.0;
@@ -6793,8 +7080,10 @@ static void page_displays(cairo_t *cr)
 
     text_wrap(cr,
         "Changes are sent to jtlabwc through wlr-output-management and "
-        "applied atomically. At least one display must remain enabled. "
-        "Scroll to reach additional outputs.",
+        "applied atomically, and resolution, frame rate, orientation, "
+        "scale and position are saved to ~/.config/jt/*.conf. At least "
+        "one display must remain "
+        "enabled. Fullscreen tearing applies immediately.",
         8.8, 400, C_FAINT, 0.8, CONTENT_X, btn_y + 44.0, CONTENT_W, 2);
 }
 
@@ -9097,6 +9386,11 @@ static void ui_activate(App *a, int idx)
     case HIT_DISP_PRIMARY:
         displays_make_primary(h->a);
         break;
+    case HIT_DISP_TEARING:
+        g_ui.toggles[TOG_FULLSCREEN_TEARING] =
+            !g_ui.toggles[TOG_FULLSCREEN_TEARING];
+        tearing_commit();
+        break;
     case HIT_DISP_MODE: {
         Head *hh = head_get(h->a);
         if (hh) {
@@ -10010,10 +10304,7 @@ static void pointer_axis(void *data, struct wl_pointer *pointer,
 
     if (g_ui.page == PAGE_DISPLAYS && !g_ui.pos_editor_open &&
         !g_ui.mode_picker_open) {
-        int max_scroll = head_count() * 220 -
-                         (int)(DISPLAY_VIEW_BOTTOM - DISPLAY_VIEW_TOP);
-        if (max_scroll < 0)
-            max_scroll = 0;
+        int max_scroll = disp_max_scroll();
         g_ui.disp_scroll += (int)lround(wl_fixed_to_double(value));
         if (g_ui.disp_scroll < 0)
             g_ui.disp_scroll = 0;
