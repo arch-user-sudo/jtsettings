@@ -8134,20 +8134,43 @@ static void page_about(cairo_t *cr)
 /*  Frame                                                              */
 /* ------------------------------------------------------------------ */
 
+/* The dithered background depends only on the target size, so render it
+ * once into a cached surface and blit that on later frames. */
+static cairo_surface_t *g_bg_surface;
+static int g_bg_surface_w, g_bg_surface_h;
+
+static void
+bg_gradient_paint(cairo_t *cr)
+{
+    cairo_surface_t *target = cairo_get_target(cr);
+    int w = cairo_image_surface_get_width(target);
+    int h = cairo_image_surface_get_height(target);
+
+    if (!g_bg_surface || g_bg_surface_w != w || g_bg_surface_h != h) {
+        if (g_bg_surface)
+            cairo_surface_destroy(g_bg_surface);
+        g_bg_surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+        bg_gradient_fill(g_bg_surface, w, h, C_BG_TOP, 0xFFFFFFFFu, C_BG);
+        g_bg_surface_w = w;
+        g_bg_surface_h = h;
+    }
+
+    cairo_save(cr);
+    cairo_identity_matrix(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_surface(cr, g_bg_surface, 0, 0);
+    cairo_paint(cr);
+    cairo_restore(cr);
+}
+
 static void paint_content(cairo_t *cr)
 {
     g_hit_count = 0;
 
     /* Dithered window background (see bg_gradient_fill): the 7->3 ramp
-     * would otherwise band into hard stripes in 8-bit. Written into the
-     * target surface directly, so its device size (the window buffer at
-     * any output scale) needs no separate handling here. */
-    {
-        cairo_surface_t *target = cairo_get_target(cr);
-        bg_gradient_fill(target, cairo_image_surface_get_width(target),
-                         cairo_image_surface_get_height(target),
-                         C_BG_TOP, 0xFFFFFFFFu, C_BG);
-    }
+     * would otherwise band into hard stripes in 8-bit. Cached by size;
+     * blitted 1:1 in device pixels. */
+    bg_gradient_paint(cr);
 
     glow_ensure();
     glow_paint(cr, g_ambient_glow,
