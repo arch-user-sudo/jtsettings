@@ -162,10 +162,12 @@ static double g_terminal_font_size = TERM_FONT_SIZE_DEFAULT;
 static char g_font_names[FONT_LIST_MAX][FONT_NAME_MAX];
 static int g_font_name_count;
 
-/* Startup Apps page.  The list is loaded from ~/.config/jt/startup.conf;
- * there are no built-in entries, so a fresh install starts empty. */
-#define STARTUP_MAX     8
+/* Startup Apps page.  The list is loaded from ~/.config/jt/startup.conf.
+ * jtcontrold is always listed (it can be switched off but never removed),
+ * so one slot is reserved for it. */
+#define STARTUP_MAX     9
 #define STARTUP_CMD_MAX 512
+#define STARTUP_PERMANENT_CMD "jtcontrold"
 
 /* Default Apps page: discovered .desktop files, shared XDG MIME defaults and
  * the XDG desktop portal backend shown as one more row on the same page. */
@@ -3185,6 +3187,79 @@ startup_name(const char *cmd, char *buf, size_t n)
     buf[len] = '\0';
 }
 
+/* Whether this row is the permanent jtcontrold entry. */
+static int
+startup_is_permanent(const StartupEntry *e)
+{
+    char name[64];
+    startup_name(e->command, name, sizeof name);
+    return !strcmp(name, STARTUP_PERMANENT_CMD);
+}
+
+/* Keep jtcontrold in the list even when startup.conf does not mention it.
+ * It is inserted disabled; the switch decides whether it runs. */
+static void
+startup_ensure_permanent(void)
+{
+    for (int i = 0; i < g_startup_count; i++)
+        if (startup_is_permanent(&g_startups[i]))
+            return;
+    if (g_startup_count >= STARTUP_MAX)
+        return;
+    memmove(&g_startups[1], &g_startups[0],
+            (size_t)g_startup_count * sizeof g_startups[0]);
+    snprintf(g_startups[0].command, STARTUP_CMD_MAX, "%s",
+             STARTUP_PERMANENT_CMD);
+    g_startups[0].enabled = 0;
+    g_startup_count++;
+}
+
+/* jtcontrold may already be running (started by jtstartup at login). */
+static int
+startup_jtcontrold_running(void)
+{
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (!rt || !rt[0])
+        rt = "/tmp";
+    char path[256];
+    snprintf(path, sizeof path, "%s/jtcontrold-ctl.sock", rt);
+
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    if (strlen(path) >= sizeof addr.sun_path)
+        return 0;
+    snprintf(addr.sun_path, sizeof addr.sun_path, "%s", path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return 0;
+    int running = connect(fd, (struct sockaddr *)&addr, sizeof addr) == 0;
+    close(fd);
+    return running;
+}
+
+/* Start jtcontrold right away when its switch is turned on.  -d detaches it
+ * so it outlives this settings window, exactly like the jtstartup launch. */
+static void
+startup_launch_jtcontrold(void)
+{
+    if (startup_jtcontrold_running())
+        return;
+    char *path = g_find_program_in_path("jtcontrold");
+    if (!path) {
+        ui_toast("jtcontrold is not installed");
+        return;
+    }
+    gchar *argv[] = { path, (gchar *)"-d", NULL };
+    GError *err = NULL;
+    if (!g_spawn_async(NULL, argv, NULL,
+                       G_SPAWN_STDOUT_TO_DEV_NULL |
+                           G_SPAWN_STDERR_TO_DEV_NULL,
+                       NULL, NULL, NULL, &err)) {
+        if (err)
+            g_error_free(err);
+    }
+    g_free(path);
+}
+
 static void
 startup_save(void)
 {
@@ -3217,7 +3292,10 @@ startup_load(void)
     g_startup_count = 0;
 
     FILE *f = fopen(path, "r");
-    if (!f) return 0;
+    if (!f) {
+        startup_ensure_permanent();
+        return 0;
+    }
 
     char line[1024];
     while (fgets(line, sizeof line, f)) {
@@ -3255,6 +3333,7 @@ startup_load(void)
         g_startup_count++;
     }
     fclose(f);
+    startup_ensure_permanent();
     return 1;
 }
 
@@ -6157,8 +6236,14 @@ static void
 startup_input_commit(void)
 {
     char *cmd = startup_trim(g_ui.startup_input);
-    if (*cmd)
-        startup_add(cmd);
+    if (*cmd) {
+        char name[64];
+        startup_name(cmd, name, sizeof name);
+        if (!strcmp(name, STARTUP_PERMANENT_CMD))
+            ui_toast("jtcontrold is always listed");
+        else
+            startup_add(cmd);
+    }
     startup_input_cancel();
 }
 
@@ -6302,8 +6387,13 @@ static void page_startup(cairo_t *cr)
         text_draw(cr, g_startups[i].command, 8.5, 400, C_DIM, 0.75,
                   tx + 62.0, ry + 22.0, ALIGN_LEFT, 0.1);
 
-        paint_button(cr, tx + tw - 136.0, ry + 9.0, 66.0, 26.0,
-                     "Remove", 0, BTN_START_REMOVE_FIRST + i);
+        if (startup_is_permanent(&g_startups[i])) {
+            text_draw(cr, "Always listed", 8.5, 500, C_FAINT, 0.8,
+                      tx + tw - 136.0, ry + 16.0, ALIGN_LEFT, 0.1);
+        } else {
+            paint_button(cr, tx + tw - 136.0, ry + 9.0, 66.0, 26.0,
+                         "Remove", 0, BTN_START_REMOVE_FIRST + i);
+        }
 
         paint_switch(cr, tx + tw - 58.0, ry + 12.0,
                      g_startups[i].enabled, HIT_START_TOGGLE, i);
@@ -9338,6 +9428,9 @@ static void ui_activate(App *a, int idx)
         if (h->a >= 0 && h->a < g_startup_count) {
             g_startups[h->a].enabled = !g_startups[h->a].enabled;
             startup_save();
+            if (startup_is_permanent(&g_startups[h->a]) &&
+                g_startups[h->a].enabled)
+                startup_launch_jtcontrold();
             ui_toast(g_startups[h->a].enabled
                      ? "Startup application enabled"
                      : "Startup application disabled");
@@ -9540,7 +9633,12 @@ static void ui_activate(App *a, int idx)
         if (h->a >= BTN_START_REMOVE_FIRST &&
             h->a <= BTN_START_REMOVE_LAST &&
             h->a < BTN_START_REMOVE_FIRST + g_startup_count) {
-            startup_remove(h->a - BTN_START_REMOVE_FIRST);
+            int idx = h->a - BTN_START_REMOVE_FIRST;
+            if (startup_is_permanent(&g_startups[idx])) {
+                ui_toast("jtcontrold is always listed");
+                break;
+            }
+            startup_remove(idx);
             ui_toast("Startup application removed");
             break;
         }
