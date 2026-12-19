@@ -737,6 +737,7 @@ enum {
     HIT_WX_RESULT,
     HIT_ZOOM_SCRIM,
     HIT_REPO_LINK,
+    HIT_DL_CARD,
     HIT_FONT_FIELD,
     HIT_FONT_PICK
 };
@@ -8086,15 +8087,20 @@ static const RepoLink ABOUT_REPOS[] = {
 	{ "jtfiles",	"https://github.com/arch-user-sudo/jtfiles/activity" },
 	{ "jtimv",	"https://github.com/arch-user-sudo/jtimv/activity" },
 	{ "jtportal",	"https://github.com/arch-user-sudo/jtportal/activity" },
-
-
+	{ "jterm",	"https://github.com/arch-user-sudo/jterm/activity" },
+	{ "jtcontrold",	"https://github.com/arch-user-sudo/jtcontrold/activity" },
+	{ "jtcontrol",	"https://github.com/arch-user-sudo/jtcontrol/activity" },
 };
 #define ABOUT_REPO_COUNT ((int)(sizeof ABOUT_REPOS / sizeof ABOUT_REPOS[0]))
 
+/* The download card sits below the repository list. */
+#define ABOUT_DL_Y (ABOUT_LINKS_Y + ABOUT_REPO_COUNT * \
+                    (ABOUT_LINK_H + ABOUT_LINK_GAP) + 22.0)
+#define ABOUT_DL_H 58.0
+
 static double about_max_scroll(void)
 {
-    double bottom = ABOUT_LINKS_Y + ABOUT_REPO_COUNT *
-        (ABOUT_LINK_H + ABOUT_LINK_GAP) + ABOUT_BOTTOM_PAD;
+    double bottom = ABOUT_DL_Y + ABOUT_DL_H + ABOUT_BOTTOM_PAD;
     double max = bottom - ABOUT_VIEW_BOTTOM;
     return max > 0.0 ? max : 0.0;
 }
@@ -8213,6 +8219,28 @@ static void page_about(cairo_t *cr)
         text_draw(cr, "View activity →", 9.5, 500,
                   hot ? C_ACCENT_HI : C_ACCENT, 0.9,
                   gx + gw - 16.0, ry + 12.0, ALIGN_RIGHT, 0.2);
+    }
+
+    double dy = ABOUT_DL_Y + sy;
+    if (dy + ABOUT_DL_H >= view_top && dy <= view_bottom) {
+        int idx = add_hit(HIT_DL_CARD, 0, 0, gx, dy, gw, ABOUT_DL_H);
+        int hot = hit_hover(idx);
+
+        rgba(cr, C_ACCENT, hot ? 0.16 : 0.09);
+        rounded_rect(cr, gx, dy, gw, ABOUT_DL_H, 9.0);
+        cairo_fill(cr);
+        rgba(cr, C_ACCENT, hot ? 0.85 : 0.45);
+        cairo_set_line_width(cr, 1.0);
+        rounded_rect(cr, gx + 0.5, dy + 0.5, gw - 1.0,
+                     ABOUT_DL_H - 1.0, 8.5);
+        cairo_stroke(cr);
+
+        text_draw(cr, "Download jtcontrol android app here →",
+                  11.5, 600, hot ? C_ACCENT_HI : C_ACCENT, 0.95,
+                  gx + 18.0, dy + 9.0, ALIGN_LEFT, 0.1);
+        text_draw(cr, "github.com/arch-user-sudo/jtcontrol/releases",
+                  8.5, 400, C_DIM, 0.8,
+                  gx + 18.0, dy + 28.0, ALIGN_LEFT, 0.1);
     }
 
     g_hit_clip_top = -1.0;
@@ -9616,6 +9644,13 @@ static void ui_activate(App *a, int idx)
         if (h->a >= 0 && h->a < ABOUT_REPO_COUNT &&
             open_url(ABOUT_REPOS[h->a].url))
             ui_toast("Opening repository activity…");
+        else
+            ui_toast("Could not open browser");
+        break;
+
+    case HIT_DL_CARD:
+        if (open_url("https://github.com/arch-user-sudo/jtcontrol/releases"))
+            ui_toast("Opening jtcontrol releases…");
         else
             ui_toast("Could not open browser");
         break;
