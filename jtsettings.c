@@ -1178,7 +1178,7 @@ static void ui_set_page(int page)
 static void ui_init(void)
 {
     memset(&g_ui, 0, sizeof g_ui);
-    g_ui.page = PAGE_KEYBINDINGS;
+    g_ui.page = PAGE_APPEARANCE;
     g_ui.hover = -1;
     g_ui.pressed = -1;
     g_ui.pointer_x = -1;
@@ -2382,24 +2382,6 @@ static void paint_sidebar(cairo_t *cr, double now)
         cairo_fill(cr);
     }
 
-    paint_divider(cr, 22.0, WIN_H - 128.0, SIDEBAR_W - 44.0);
-
-    text_draw(cr, "PREVIEW BUILD", 8.0, 600, C_FAINT, 0.9,
-              24.0, WIN_H - 110.0, ALIGN_LEFT, 1.7);
-    text_draw(cr, "jtsettings 0.1.0", 10.5, 600, 0xD6D6D6, 0.92,
-              24.0, WIN_H - 92.0, ALIGN_LEFT, 0.1);
-
-    rgba(cr, C_ACCENT, 0.95);
-    cairo_arc(cr, 29.0, WIN_H - 62.0, 4.0, 0.0, 2.0 * PI);
-    cairo_fill(cr);
-    char hex[16];
-    snprintf(hex, sizeof hex, "#%06X", C_ACCENT);
-    text_draw(cr, hex, 9.5, 500, C_DIM, 0.9,
-              40.0, WIN_H - 68.0, ALIGN_LEFT, 0.6);
-
-    text_draw(cr, "↑ ↓  switch pages", 8.5, 400, C_FAINT, 0.8,
-              24.0, WIN_H - 42.0, ALIGN_LEFT, 0.2);
-
     rgba(cr, C_BORDER, 0.35);
     cairo_set_line_width(cr, 1.0);
     cairo_move_to(cr, SIDEBAR_W - 0.5, 0.0);
@@ -2415,31 +2397,6 @@ static void paint_header(cairo_t *cr)
               CONTENT_X, 18.0, ALIGN_LEFT, 0.0);
     text_draw(cr, PAGE_SUBS[g_ui.page], 10.0, 400, C_DIM, 0.82,
               CONTENT_X, 51.0, ALIGN_LEFT, 0.15);
-
-    char hex[16];
-    snprintf(hex, sizeof hex, "#%06X", C_ACCENT);
-    double pill_w = 116.0;
-    double px = WIN_W - 36.0 - pill_w;
-
-    rgba(cr, C_FG, 0.025);
-    rounded_rect(cr, px, 16.0, pill_w, 28.0, 14.0);
-    cairo_fill(cr);
-    rgba(cr, C_BORDER, 0.45);
-    cairo_set_line_width(cr, 1.0);
-    rounded_rect(cr, px + 0.5, 16.5, pill_w - 1.0, 27.0, 13.5);
-    cairo_stroke(cr);
-
-    rgba(cr, C_ACCENT, 0.16);
-    cairo_arc(cr, px + 17.0, 30.0, 7.0, 0.0, 2.0 * PI);
-    cairo_fill(cr);
-    rgba(cr, C_ACCENT, 1.0);
-    cairo_arc(cr, px + 17.0, 30.0, 3.6, 0.0, 2.0 * PI);
-    cairo_fill(cr);
-    text_draw(cr, hex, 9.5, 600, 0xDCDCDC, 0.92,
-              px + 30.0, 23.0, ALIGN_LEFT, 0.8);
-
-    text_draw(cr, "JT · Wayland", 9.0, 400, C_FAINT, 0.85,
-              WIN_W - 36.0, 51.0, ALIGN_RIGHT, 0.2);
 }
 
 static void pos_canvas_bounds(double *cx, double *cy,
@@ -11883,7 +11840,7 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    int page = PAGE_KEYBINDINGS;
+    int page = PAGE_APPEARANCE;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--page") && i + 1 < argc) {
