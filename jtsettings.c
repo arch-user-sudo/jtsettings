@@ -4064,6 +4064,13 @@ jterm_font_reload(void)
     app_send("jterm-ctl.sock", "fonts\n");
 }
 
+/* And the hub overview. */
+static void
+jthub_font_reload(void)
+{
+    app_send("jthub-ctl.sock", "fonts\n");
+}
+
 
 static void
 profile_config_path(char *buf, size_t n)
@@ -9597,6 +9604,7 @@ static void ui_activate(App *a, int idx)
                 jtimv_font_reload();
                 jtupdate_font_reload();
 		jtlabwc_font_reload();
+                jthub_font_reload();
                 ui_toast("Interface font saved");
             } else {
                 ui_toast("Could not write /etc/jt/fonts.conf");
