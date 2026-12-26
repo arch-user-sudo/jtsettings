@@ -739,7 +739,8 @@ enum {
     HIT_REPO_LINK,
     HIT_DL_CARD,
     HIT_FONT_FIELD,
-    HIT_FONT_PICK
+    HIT_FONT_PICK,
+    HIT_DAEMON_TOGGLE
 };
 
 enum {
@@ -3154,14 +3155,36 @@ startup_is_permanent(const StartupEntry *e)
     return !strcmp(name, STARTUP_PERMANENT_CMD);
 }
 
-/* Keep jtcontrold in the list even when startup.conf does not mention it.
- * It is inserted disabled; the switch decides whether it runs. */
-static void
-startup_ensure_permanent(void)
+/* The permanent jtcontrold row, or NULL when the list is full of other
+ * entries.  Its switch lives on the Input page, not in Startup Apps. */
+static StartupEntry *
+startup_permanent(void)
 {
     for (int i = 0; i < g_startup_count; i++)
         if (startup_is_permanent(&g_startups[i]))
-            return;
+            return &g_startups[i];
+    return NULL;
+}
+
+/* Number of Startup Apps rows shown (everything except jtcontrold). */
+static int
+startup_visible_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < g_startup_count; i++)
+        if (!startup_is_permanent(&g_startups[i]))
+            n++;
+    return n;
+}
+
+/* Keep jtcontrold in the list even when startup.conf does not mention it.
+ * It is inserted disabled; the switch on the Input page decides whether it
+ * runs. */
+static void
+startup_ensure_permanent(void)
+{
+    if (startup_permanent())
+        return;
     if (g_startup_count >= STARTUP_MAX)
         return;
     memmove(&g_startups[1], &g_startups[0],
@@ -3216,6 +3239,40 @@ startup_launch_jtcontrold(void)
             g_error_free(err);
     }
     g_free(path);
+}
+
+/* Stop a running jtcontrold when its switch is turned off.  Its control
+ * socket only accepts accent/rainbow lines, so signal the daemon instead;
+ * it handles SIGTERM by shutting down cleanly.  Returns how many processes
+ * were signalled. */
+static int
+startup_stop_jtcontrold(void)
+{
+    DIR *proc = opendir("/proc");
+    if (!proc)
+        return 0;
+    int stopped = 0;
+    struct dirent *de;
+    while ((de = readdir(proc))) {
+        char *end = NULL;
+        long pid = strtol(de->d_name, &end, 10);
+        if (!end || *end || pid <= 0 || (pid_t)pid == getpid())
+            continue;
+
+        char path[64], comm[64];
+        snprintf(path, sizeof path, "/proc/%ld/comm", pid);
+        FILE *f = fopen(path, "r");
+        if (!f)
+            continue;
+        int match = fgets(comm, sizeof comm, f) &&
+                    !strncmp(comm, "jtcontrold", 10) &&
+                    (comm[10] == '\n' || comm[10] == '\0');
+        fclose(f);
+        if (match && kill((pid_t)pid, SIGTERM) == 0)
+            stopped++;
+    }
+    closedir(proc);
+    return stopped;
 }
 
 static void
@@ -6205,7 +6262,7 @@ startup_input_commit(void)
         char name[64];
         startup_name(cmd, name, sizeof name);
         if (!strcmp(name, STARTUP_PERMANENT_CMD))
-            ui_toast("jtcontrold is always listed");
+            ui_toast("jtcontrold is controlled from the Input page");
         else
             startup_add(cmd);
     }
@@ -6296,7 +6353,7 @@ static double startup_max_scroll(void)
 {
     double top, bottom, view_h;
     startup_geom(&top, &bottom, &view_h);
-    double total = g_startup_count * STARTUP_ROW_H;
+    double total = startup_visible_count() * STARTUP_ROW_H;
     return total > view_h ? total - view_h : 0.0;
 }
 
@@ -6317,7 +6374,8 @@ static void page_startup(cairo_t *cr)
               tx + tw - 20.0, ty + 14.0, ALIGN_RIGHT, 1.4);
     paint_divider(cr, tx + 20.0, ty + 34.0, tw - 40.0);
 
-    if (g_startup_count == 0) {
+    int visible = startup_visible_count();
+    if (visible == 0) {
         text_draw(cr, "No startup applications", 14.0, 600, C_FG, 0.9,
                   tx + tw / 2.0, ty + th / 2.0 - 54.0,
                   ALIGN_CENTER, 0.15);
@@ -6338,8 +6396,13 @@ static void page_startup(cairo_t *cr)
     g_hit_clip_top = list_top;
     g_hit_clip_bottom = list_bottom;
 
+    int row = 0;
     for (int i = 0; i < g_startup_count; i++) {
-        double ry = list_top + i * STARTUP_ROW_H - g_ui.startup_scroll;
+        /* jtcontrold's switch lives on the Input page. */
+        if (startup_is_permanent(&g_startups[i]))
+            continue;
+        double ry = list_top + row * STARTUP_ROW_H - g_ui.startup_scroll;
+        row++;
         if (ry + STARTUP_ROW_H < list_top || ry > list_bottom)
             continue;
         char name[64];
@@ -6352,18 +6415,13 @@ static void page_startup(cairo_t *cr)
         text_draw(cr, g_startups[i].command, 8.5, 400, C_DIM, 0.75,
                   tx + 62.0, ry + 22.0, ALIGN_LEFT, 0.1);
 
-        if (startup_is_permanent(&g_startups[i])) {
-            text_draw(cr, "Always listed", 8.5, 500, C_FAINT, 0.8,
-                      tx + tw - 136.0, ry + 16.0, ALIGN_LEFT, 0.1);
-        } else {
-            paint_button(cr, tx + tw - 136.0, ry + 9.0, 66.0, 26.0,
-                         "Remove", 0, BTN_START_REMOVE_FIRST + i);
-        }
+        paint_button(cr, tx + tw - 136.0, ry + 9.0, 66.0, 26.0,
+                     "Remove", 0, BTN_START_REMOVE_FIRST + i);
 
         paint_switch(cr, tx + tw - 58.0, ry + 12.0,
                      g_startups[i].enabled, HIT_START_TOGGLE, i);
 
-        if (i < g_startup_count - 1)
+        if (row < visible)
             paint_divider(cr, tx + 20.0, ry + 43.0, tw - 40.0);
     }
 
@@ -6375,7 +6433,7 @@ static void page_startup(cairo_t *cr)
         double track_x = tx + tw + 8.0;
         double track_y = list_top + 4.0;
         double track_h = view_h - 8.0;
-        double total_h = g_startup_count * STARTUP_ROW_H;
+        double total_h = visible * STARTUP_ROW_H;
         double thumb_h = track_h * (view_h / total_h);
         if (thumb_h < 28.0)
             thumb_h = 28.0;
@@ -6648,6 +6706,8 @@ static void page_defaultapps(cairo_t *cr)
 #define INPUT_POINTER_H 306.0
 #define INPUT_KB_H      292.0
 #define INPUT_OPTIONS_H 160.0
+#define INPUT_DAEMON_H  92.0
+#define INPUT_DAEMON_GAP 16.0
 #define INPUT_NOTE_Y    (WIN_H - 56.0)
 #define INPUT_HEADER_GAP 20.0
 #define INPUT_KB_GAP     40.0
@@ -6664,7 +6724,7 @@ static double input_content_bottom(void)
     double card_top = INPUT_TOP + INPUT_HEADER_GAP;
     double kb_y = card_top + INPUT_POINTER_H + INPUT_KB_GAP;
     double opt_y = kb_y + INPUT_KB_H + 16.0;
-    return opt_y + INPUT_OPTIONS_H;
+    return opt_y + INPUT_OPTIONS_H + INPUT_DAEMON_GAP + INPUT_DAEMON_H;
 }
 
 static double input_max_scroll(void)
@@ -6779,6 +6839,19 @@ static void page_input(cairo_t *cr)
                      "Middle click",
                      "Press both buttons",
                      g_ui.toggles[TOG_MIDDLE], TOG_MIDDLE);
+
+    double dy = gy + INPUT_OPTIONS_H + INPUT_DAEMON_GAP;
+    paint_card(cr, CONTENT_X, dy, CONTENT_W, INPUT_DAEMON_H);
+    text_draw(cr, "Control daemon", 12.0, 600, 0xE8E8E8, 0.95,
+              CONTENT_X + 18.0, dy + 16.0, ALIGN_LEFT, 0.1);
+    StartupEntry *daemon = startup_permanent();
+    paint_toggle_row_ex(cr, CONTENT_X + 18.0, dy + 40.0, inner,
+                        "jtcontrold",
+                        "Remote control server · autostart and live on/off",
+                        daemon && daemon->enabled, 0, HIT_DAEMON_TOGGLE);
+    text_draw(cr, "Saved to ~/.config/jt/startup.conf · applied immediately",
+              8.5, 400, C_FAINT, 0.8,
+              CONTENT_X + 18.0, dy + 72.0, ALIGN_LEFT, 0.1);
 
     g_hit_clip_top = -1.0;
     g_hit_clip_bottom = -1.0;
@@ -9420,14 +9493,26 @@ static void ui_activate(App *a, int idx)
         if (h->a >= 0 && h->a < g_startup_count) {
             g_startups[h->a].enabled = !g_startups[h->a].enabled;
             startup_save();
-            if (startup_is_permanent(&g_startups[h->a]) &&
-                g_startups[h->a].enabled)
-                startup_launch_jtcontrold();
             ui_toast(g_startups[h->a].enabled
                      ? "Startup application enabled"
                      : "Startup application disabled");
         }
         break;
+    case HIT_DAEMON_TOGGLE: {
+        StartupEntry *e = startup_permanent();
+        if (!e)
+            break;
+        e->enabled = !e->enabled;
+        startup_save();
+        if (e->enabled) {
+            startup_launch_jtcontrold();
+            ui_toast("jtcontrold enabled");
+        } else {
+            startup_stop_jtcontrold();
+            ui_toast("jtcontrold disabled");
+        }
+        break;
+    }
     case HIT_SEGMENT:
         if (h->a >= 0 && h->a < SEG_COUNT) {
             g_ui.segments[h->a] = h->b;
@@ -9635,7 +9720,7 @@ static void ui_activate(App *a, int idx)
             h->a < BTN_START_REMOVE_FIRST + g_startup_count) {
             int idx = h->a - BTN_START_REMOVE_FIRST;
             if (startup_is_permanent(&g_startups[idx])) {
-                ui_toast("jtcontrold is always listed");
+                ui_toast("jtcontrold is controlled from the Input page");
                 break;
             }
             startup_remove(idx);
