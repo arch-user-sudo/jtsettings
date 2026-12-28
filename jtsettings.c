@@ -162,6 +162,12 @@ static double g_terminal_font_size = TERM_FONT_SIZE_DEFAULT;
 static char g_font_names[FONT_LIST_MAX][FONT_NAME_MAX];
 static int g_font_name_count;
 
+/* Icon themes offered in the appearance picker. */
+#define ICON_THEME_DEFAULT "hicolor"
+static char g_icon_theme[128] = ICON_THEME_DEFAULT;
+static char g_icon_theme_names[FONT_LIST_MAX][FONT_NAME_MAX];
+static int g_icon_theme_name_count;
+
 /* Startup Apps page.  The list is loaded from ~/.config/jt/startup.conf.
  * jtcontrold is always listed (it can be switched off but never removed),
  * so one slot is reserved for it. */
@@ -482,6 +488,61 @@ static void font_family_set(const char *family)
         return;
     snprintf(g_font_family, sizeof g_font_family, "%s", family);
     font_cache_clear();
+}
+
+static void
+icon_theme_list_add(const char *name)
+{
+    if (!name || !*name || g_icon_theme_name_count >= FONT_LIST_MAX)
+        return;
+    for (int i = 0; i < g_icon_theme_name_count; i++)
+        if (!strcasecmp(g_icon_theme_names[i], name))
+            return;
+    snprintf(g_icon_theme_names[g_icon_theme_name_count], FONT_NAME_MAX, "%s", name);
+    g_icon_theme_name_count++;
+}
+
+static void
+icon_theme_list_load(void)
+{
+    if (g_icon_theme_name_count > 0)
+        return;
+
+    const char *home = getenv("HOME");
+    char roots[4][PATH_MAX];
+    int nr = 0;
+    snprintf(roots[nr++], sizeof roots[0], "/usr/share/icons");
+    snprintf(roots[nr++], sizeof roots[0], "/usr/local/share/icons");
+    if (home) {
+        snprintf(roots[nr++], sizeof roots[0], "%s/.local/share/icons", home);
+        snprintf(roots[nr++], sizeof roots[0], "%s/.icons", home);
+    }
+
+    for (int r = 0; r < nr; r++) {
+        DIR *d = opendir(roots[r]);
+        if (!d) continue;
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (de->d_name[0] == '.') continue;
+            char idx[PATH_MAX];
+            snprintf(idx, sizeof idx, "%s/%s/index.theme", roots[r], de->d_name);
+            if (access(idx, R_OK) == 0)
+                icon_theme_list_add(de->d_name);
+        }
+        closedir(d);
+    }
+
+    for (int i = 1; i < g_icon_theme_name_count; i++) {
+        char tmp[FONT_NAME_MAX];
+        snprintf(tmp, sizeof tmp, "%s", g_icon_theme_names[i]);
+        int j = i - 1;
+        while (j >= 0 && strcasecmp(g_icon_theme_names[j], tmp) > 0) {
+            snprintf(g_icon_theme_names[j + 1], FONT_NAME_MAX, "%s",
+                     g_icon_theme_names[j]);
+            j--;
+        }
+        snprintf(g_icon_theme_names[j + 1], FONT_NAME_MAX, "%s", tmp);
+    }
 }
 
 /* Enumerate Pango families once for the Appearance dropdown. */
@@ -875,7 +936,8 @@ static int g_profile_dirty;
 /* Which selector the shared Appearance font dropdown is currently serving. */
 enum {
     FONT_PICK_INTERFACE,
-    FONT_PICK_TERMINAL
+    FONT_PICK_TERMINAL,
+    FONT_PICK_ICON_THEME
 };
 
 typedef struct {
@@ -3894,6 +3956,8 @@ appearance_load(void)
                     rainbow_set(1, mono_sec());
                 if (on || off)
                     g_ui.toggles[TOG_RAINBOW] = rainbow_mode ? 1 : 0;
+            } else if (!strcasecmp(key, "icon_theme")) {
+                snprintf(g_icon_theme, sizeof g_icon_theme, "%s", value);
             }
         }
         fclose(f);
@@ -3931,13 +3995,14 @@ appearance_save(void)
     if (!f) return;
 
     fprintf(f, "# jtsettings appearance configuration\n");
-    fprintf(f, "# Written by jtsettings, read by jtlabwc.\n");
+    fprintf(f, "# Written by jtsettings, read by jtlabwc and jtwpi.\n");
     fprintf(f, "accent_border_animation=%s\n",
             g_ui.toggles[TOG_BORDER_ANIM] ? "true" : "false");
     fprintf(f, "window_buttons=%s\n",
             g_ui.toggles[TOG_WINDOW_BUTTONS] ? "true" : "false");
     fprintf(f, "rainbow=%s\n",
             g_ui.toggles[TOG_RAINBOW] ? "true" : "false");
+    fprintf(f, "icon_theme=%s\n", g_icon_theme[0] ? g_icon_theme : ICON_THEME_DEFAULT);
     fclose(f);
 }
 
@@ -7221,9 +7286,10 @@ static void page_displays(cairo_t *cr)
 
 #define APPEARANCE_TOP           102.0
 #define APPEARANCE_FONT_CARD_Y   608.0
-#define APPEARANCE_FONT_CARD_H   184.0
+#define APPEARANCE_FONT_CARD_H   262.0
 #define APPEARANCE_FONT_FIELD_Y  (APPEARANCE_FONT_CARD_Y + 42.0)
-#define APPEARANCE_TERM_FONT_FIELD_Y (APPEARANCE_FONT_CARD_Y + 120.0)
+#define APPEARANCE_ICON_THEME_FIELD_Y (APPEARANCE_FONT_CARD_Y + 120.0)
+#define APPEARANCE_TERM_FONT_FIELD_Y (APPEARANCE_FONT_CARD_Y + 198.0)
 #define APPEARANCE_FONT_FIELD_H  34.0
 #define APPEARANCE_TERM_SIZE_CARD_Y \
     (APPEARANCE_FONT_CARD_Y + APPEARANCE_FONT_CARD_H + 80.0)
@@ -7251,22 +7317,51 @@ static double appearance_max_scroll(void)
                ? APPEARANCE_CONTENT_BOTTOM - bottom : 0.0;
 }
 
-/* The family the open dropdown is choosing between. */
+static int
+font_picker_count(void)
+{
+    if (g_ui.font_picker_target == FONT_PICK_ICON_THEME)
+        return g_icon_theme_name_count;
+    return g_font_name_count;
+}
+
+static const char *
+font_picker_name(int i)
+{
+    if (g_ui.font_picker_target == FONT_PICK_ICON_THEME)
+        return g_icon_theme_names[i];
+    return g_font_names[i];
+}
+
+/* The family/theme the open dropdown is choosing between. */
 static const char *
 font_picker_family(void)
 {
-    return g_ui.font_picker_target == FONT_PICK_TERMINAL
-               ? g_terminal_font_family
-               : g_font_family;
+    if (g_ui.font_picker_target == FONT_PICK_TERMINAL)
+        return g_terminal_font_family;
+    if (g_ui.font_picker_target == FONT_PICK_ICON_THEME)
+        return g_icon_theme;
+    return g_font_family;
 }
 
 /* Document Y of the field the open dropdown hangs from. */
 static double
 font_picker_field_y(void)
 {
-    return g_ui.font_picker_target == FONT_PICK_TERMINAL
-               ? APPEARANCE_TERM_FONT_FIELD_Y
-               : APPEARANCE_FONT_FIELD_Y;
+    if (g_ui.font_picker_target == FONT_PICK_TERMINAL)
+        return APPEARANCE_TERM_FONT_FIELD_Y;
+    if (g_ui.font_picker_target == FONT_PICK_ICON_THEME)
+        return APPEARANCE_ICON_THEME_FIELD_Y;
+    return APPEARANCE_FONT_FIELD_Y;
+}
+
+static void
+font_picker_load(void)
+{
+    if (g_ui.font_picker_target == FONT_PICK_ICON_THEME)
+        icon_theme_list_load();
+    else
+        font_list_load();
 }
 
 /* One dropdown field in the typography card.  `target` is carried in the
@@ -7382,8 +7477,18 @@ static void page_appearance(cairo_t *cr)
 
     paint_divider(cr, lx, fy_card + 86.0, inner);
 
-    text_draw(cr, "Terminal font", 12.0, 600, 0xE8E8E8, 0.95,
+    text_draw(cr, "Icon theme", 12.0, 600, 0xE8E8E8, 0.95,
               lx, fy_card + 96.0, ALIGN_LEFT, 0.1);
+    paint_font_field(cr, lx, inner, APPEARANCE_ICON_THEME_FIELD_Y,
+                     g_icon_theme,
+                     g_ui.font_picker_open &&
+                         g_ui.font_picker_target == FONT_PICK_ICON_THEME,
+                     FONT_PICK_ICON_THEME);
+
+    paint_divider(cr, lx, fy_card + 164.0, inner);
+
+    text_draw(cr, "Terminal font", 12.0, 600, 0xE8E8E8, 0.95,
+              lx, fy_card + 174.0, ALIGN_LEFT, 0.1);
 
     paint_font_field(cr, lx, inner, APPEARANCE_TERM_FONT_FIELD_Y,
                      g_terminal_font_family,
@@ -7393,12 +7498,13 @@ static void page_appearance(cairo_t *cr)
 
     text_draw(cr, "Interface: /etc/jt/fonts.conf · Terminal: "
               "/etc/jt/terminal.conf · editable by any user",
-              8.8, 400, C_DIM, 0.8, lx, fy_card + 164.0, ALIGN_LEFT, 0.1);
+              8.8, 400, C_DIM, 0.8, lx, fy_card + 242.0, ALIGN_LEFT, 0.1);
 
     text_wrap(cr,
         "The interface family applies to jtsettings and JTLab immediately. "
-        "The terminal family is read by jterm from /etc/jt/terminal.conf "
-        "and reloads open terminals live; jterm does not read fonts.conf.",
+        "The icon theme is saved to ~/.config/jt/appearance.conf and used by "
+        "jtwpi for desktop app icons (no GTK). The terminal font is read by "
+        "jterm from /etc/jt/terminal.conf.",
         8.8, 400, C_FAINT, 0.8, CONTENT_X,
         fy_card + APPEARANCE_FONT_CARD_H + 20.0, CONTENT_W, 2);
 
@@ -7467,7 +7573,7 @@ static void page_appearance(cairo_t *cr)
 
 static int font_picker_visible(void)
 {
-    int n = g_font_name_count;
+    int n = font_picker_count();
     if (n > FONT_PICKER_ROWS)
         n = FONT_PICKER_ROWS;
     if (n < 1)
@@ -7477,7 +7583,7 @@ static int font_picker_visible(void)
 
 static int font_picker_max_scroll(void)
 {
-    int max = g_font_name_count - font_picker_visible();
+    int max = font_picker_count() - font_picker_visible();
     return max > 0 ? max : 0;
 }
 
@@ -7500,18 +7606,16 @@ static void font_picker_rect(double *px, double *py, double *pw, double *ph)
 }
 
 /* Open the shared dropdown for one selector, scrolled to its current
- * family.  Used by both font fields in the typography card. */
+ * family/theme. */
 static void
 font_picker_open_for(int target)
 {
-    g_ui.font_picker_target = target == FONT_PICK_TERMINAL
-                                  ? FONT_PICK_TERMINAL
-                                  : FONT_PICK_INTERFACE;
+    g_ui.font_picker_target = target;
     g_ui.font_picker_open = 1;
     g_ui.font_picker_scroll = 0;
-    font_list_load();
-    for (int i = 0; i < g_font_name_count; i++) {
-        if (!strcasecmp(g_font_names[i], font_picker_family())) {
+    font_picker_load();
+    for (int i = 0; i < font_picker_count(); i++) {
+        if (!strcasecmp(font_picker_name(i), font_picker_family())) {
             g_ui.font_picker_scroll = i - font_picker_visible() / 2;
             break;
         }
@@ -7530,7 +7634,8 @@ static void paint_font_picker(cairo_t *cr)
     if (!g_ui.font_picker_open)
         return;
 
-    font_list_load();
+    font_picker_load();
+    int count = font_picker_count();
     int max_scroll = font_picker_max_scroll();
     if (g_ui.font_picker_scroll > max_scroll)
         g_ui.font_picker_scroll = max_scroll;
@@ -7554,18 +7659,21 @@ static void paint_font_picker(cairo_t *cr)
     paint_card(cr, px, py, pw, ph);
 
     int rows = font_picker_visible();
-    if (g_font_name_count == 0) {
-        text_draw(cr, "No fonts were found", 10.0, 400, C_DIM, 0.85,
+    if (count == 0) {
+        const char *msg = (g_ui.font_picker_target == FONT_PICK_ICON_THEME)
+                              ? "No icon themes were found"
+                              : "No fonts were found";
+        text_draw(cr, msg, 10.0, 400, C_DIM, 0.85,
                   px + 18.0, py + 12.0, ALIGN_LEFT, 0.1);
         return;
     }
     for (int row = 0; row < rows; row++) {
         int i = g_ui.font_picker_scroll + row;
-        if (i >= g_font_name_count)
+        if (i >= count)
             break;
 
         double ry = py + 12.0 + row * 32.0;
-        int on = !strcasecmp(g_font_names[i], font_picker_family());
+        int on = !strcasecmp(font_picker_name(i), font_picker_family());
         int idx = add_hit(HIT_FONT_PICK, i, g_ui.font_picker_target,
                           px + 8.0, ry, pw - 16.0, 28.0);
         int hot = hit_hover(idx);
@@ -7576,7 +7684,7 @@ static void paint_font_picker(cairo_t *cr)
             cairo_fill(cr);
         }
 
-        text_draw(cr, g_font_names[i], 10.5, on ? 600 : 500,
+        text_draw(cr, font_picker_name(i), 10.5, on ? 600 : 500,
                   on ? C_ACCENT : C_FG, on ? 1.0 : 0.92,
                   px + 18.0, ry + 6.0, ALIGN_LEFT, 0.1);
 
@@ -7591,8 +7699,7 @@ static void paint_font_picker(cairo_t *cr)
         double track_x = px + pw - 7.0;
         double track_y = py + 12.0;
         double track_h = rows * 32.0;
-        double thumb_h = track_h * (double)rows /
-                         (double)g_font_name_count;
+        double thumb_h = track_h * (double)rows / (double)count;
         if (thumb_h < 16.0)
             thumb_h = 16.0;
         double thumb_y = track_y +
@@ -9619,13 +9726,11 @@ static void ui_activate(App *a, int idx)
         g_ui.pos_editor_open = 0;
         g_ui.app_picker_open = 0;
         /* The hit's `a` slot says which selector in the card was clicked. */
-        font_picker_open_for(h->a == FONT_PICK_TERMINAL
-                                 ? FONT_PICK_TERMINAL
-                                 : FONT_PICK_INTERFACE);
+        font_picker_open_for(h->a);
         break;
     case HIT_FONT_PICK:
-        if (h->a >= 0 && h->a < g_font_name_count) {
-            const char *pick = g_font_names[h->a];
+        if (h->a >= 0 && h->a < font_picker_count()) {
+            const char *pick = font_picker_name(h->a);
             if (h->b == FONT_PICK_TERMINAL) {
                 if (terminal_font_save(pick, g_terminal_font_size)) {
                     (void)terminal_font_load();
@@ -9634,6 +9739,15 @@ static void ui_activate(App *a, int idx)
                 } else {
                     ui_toast("Could not write /etc/jt/terminal.conf");
                 }
+            } else if (h->b == FONT_PICK_ICON_THEME) {
+                snprintf(g_icon_theme, sizeof g_icon_theme, "%s", pick);
+                appearance_save();
+                jtlab_reload();
+                jtwpi_reload();
+                jtfiles_reload();
+                app_send("xdg-desktop-portal-jt-ctl.sock", "reload\n");
+                app_send("jtportal-ctl.sock", "reload\n");
+                ui_toast("Icon theme saved");
             } else if (fonts_save(pick)) {
                 (void)fonts_load();
                 jtlab_font_reload();
