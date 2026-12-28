@@ -877,6 +877,7 @@ static const AppCategory APP_CATEGORIES[] = {
 /* The portal row is drawn and picked like a default-app row, but it has no
  * MIME types and uses its own config file. */
 #define DEFAULT_PORTAL_CAT APP_CAT_COUNT
+#define DEFAULT_SCREENCAST_CAT (APP_CAT_COUNT + 1)
 
 typedef struct {
     char id[APP_ID_MAX];
@@ -899,6 +900,7 @@ typedef struct {
 static PortalChoice g_portal_choices[MAX_PORTALS];
 static int g_portal_count;
 static char g_default_portal[PORTAL_ID_MAX];
+static char g_screencast_portal[PORTAL_ID_MAX];
 
 /* Profile page state.  g_profile_cfg mirrors ~/.config/jt/profile.config;
  * the search results and pending photo are local to this session. */
@@ -1157,6 +1159,8 @@ static void defaultapps_choose(int cat, int candidate);
 static void defaultportal_load(void);
 static void defaultportal_selected_name(char *buf, size_t n);
 static int defaultportal_choose(int candidate);
+static void defaultportal_selected_name_screencast(char *buf, size_t n);
+static int defaultportal_choose_screencast(int candidate);
 
 /* System facts shown on the About page. */
 static void sysfacts_init(void);
@@ -5729,6 +5733,10 @@ defaultapps_selected_name(int cat, char *buf, size_t n)
         defaultportal_selected_name(buf, n);
         return;
     }
+    if (cat == DEFAULT_SCREENCAST_CAT) {
+        defaultportal_selected_name_screencast(buf, n);
+        return;
+    }
     if (cat < 0 || cat >= APP_CAT_COUNT) {
         snprintf(buf, n, "Not set");
         return;
@@ -5754,6 +5762,12 @@ defaultapps_choose(int cat, int candidate)
     if (cat == DEFAULT_PORTAL_CAT) {
         g_ui.app_picker_open = 0;
         if (!defaultportal_choose(candidate))
+            defaultapps_mark_dirty();
+        return;
+    }
+    if (cat == DEFAULT_SCREENCAST_CAT) {
+        g_ui.app_picker_open = 0;
+        if (!defaultportal_choose_screencast(candidate))
             defaultapps_mark_dirty();
         return;
     }
@@ -5871,6 +5885,7 @@ static void
 defaultportal_read_default(void)
 {
     g_default_portal[0] = '\0';
+    g_screencast_portal[0] = '\0';
     char path[1024];
     defaultportal_config_path(path, sizeof path);
     FILE *f = fopen(path, "r");
@@ -5903,9 +5918,9 @@ defaultportal_read_default(void)
             value++;
         }
         if (!strcmp(key, "default") && defaultapps_valid_id(value)) {
-            snprintf(g_default_portal, sizeof g_default_portal,
-                     "%s", value);
-            break;
+            snprintf(g_default_portal, sizeof g_default_portal, "%s", value);
+        } else if (!strcmp(key, "org.freedesktop.impl.portal.ScreenCast") && defaultapps_valid_id(value)) {
+            snprintf(g_screencast_portal, sizeof g_screencast_portal, "%s", value);
         }
     }
     fclose(f);
@@ -6005,6 +6020,8 @@ defaultportal_load(void)
      * absent, so the current value never disappears from the picker. */
     if (g_default_portal[0])
         defaultportal_add(g_default_portal, NULL);
+    if (g_screencast_portal[0])
+        defaultportal_add(g_screencast_portal, NULL);
 }
 
 static int
@@ -6034,16 +6051,17 @@ defaultportal_write_config(void)
     }
 
     char section[128] = "";
-    int wrote = 0;
+    int wrote_default = 0;
+    int wrote_screencast = 0;
     char line[1024];
     while (in && fgets(line, sizeof line, in)) {
         char work[sizeof line], *s;
         snprintf(work, sizeof work, "%s", line);
         s = startup_trim(work);
         if (*s == '[' && strchr(s, ']')) {
-            if (!strcmp(section, "preferred") && !wrote) {
-                fprintf(out, "default=%s\n", g_default_portal);
-                wrote = 1;
+            if (!strcmp(section, "preferred")) {
+                if (!wrote_default) { fprintf(out, "default=%s\n", g_default_portal); wrote_default = 1; }
+                if (!wrote_screencast && g_screencast_portal[0]) { fprintf(out, "org.freedesktop.impl.portal.ScreenCast=%s\n", g_screencast_portal); wrote_screencast = 1; }
             }
             char *close = strchr(s, ']');
             *close = '\0';
@@ -6052,9 +6070,18 @@ defaultportal_write_config(void)
             char *eq = strchr(s, '=');
             if (eq) {
                 *eq = '\0';
-                if (!strcmp(startup_trim(s), "default")) {
+                char *key = startup_trim(s);
+                if (!strcmp(key, "default")) {
                     fprintf(out, "default=%s\n", g_default_portal);
-                    wrote = 1;
+                    wrote_default = 1;
+                    continue;
+                }
+                if (!strcmp(key, "org.freedesktop.impl.portal.ScreenCast")) {
+                    if (g_screencast_portal[0]) {
+                        fprintf(out, "org.freedesktop.impl.portal.ScreenCast=%s\n", g_screencast_portal);
+                    }
+                    /* if empty, drop the line */
+                    wrote_screencast = 1;
                     continue;
                 }
             }
@@ -6066,10 +6093,12 @@ defaultportal_write_config(void)
     if (in)
         fclose(in);
 
-    if (!wrote) {
+    if (!wrote_default || (!wrote_screencast && g_screencast_portal[0])) {
         if (strcmp(section, "preferred"))
             fprintf(out, "\n[preferred]\n");
-        fprintf(out, "default=%s\n", g_default_portal);
+        if (!wrote_default) fprintf(out, "default=%s\n", g_default_portal);
+        if (!wrote_screencast && g_screencast_portal[0])
+            fprintf(out, "org.freedesktop.impl.portal.ScreenCast=%s\n", g_screencast_portal);
     }
     fclose(out);
 
@@ -6099,6 +6128,25 @@ defaultportal_choose(int candidate)
     return 1;
 }
 
+static int
+defaultportal_choose_screencast(int candidate)
+{
+    if (candidate < 0 || candidate >= g_portal_count)
+        return 0;
+    char previous[PORTAL_ID_MAX];
+    snprintf(previous, sizeof previous, "%s", g_screencast_portal);
+    snprintf(g_screencast_portal, sizeof g_screencast_portal, "%s",
+             g_portal_choices[candidate].id);
+    if (!defaultportal_write_config()) {
+        snprintf(g_screencast_portal, sizeof g_screencast_portal, "%s", previous);
+        ui_toast("Could not save screen cast portal");
+        return 0;
+    }
+    g_ui.app_picker_open = 0;
+    ui_toast("Screen cast portal saved");
+    return 1;
+}
+
 static void
 defaultportal_selected_name(char *buf, size_t n)
 {
@@ -6112,13 +6160,26 @@ defaultportal_selected_name(char *buf, size_t n)
     snprintf(buf, n, "%s", name);
 }
 
+static void
+defaultportal_selected_name_screencast(char *buf, size_t n)
+{
+    if (!g_screencast_portal[0]) {
+        snprintf(buf, n, "Not set");
+        return;
+    }
+    int idx = defaultportal_index(g_screencast_portal);
+    const char *name = idx >= 0 ? g_portal_choices[idx].name
+                                : defaultportal_fallback_name(g_screencast_portal);
+    snprintf(buf, n, "%s", name);
+}
+
 #define APP_PICKER_MAX_ROWS 10
 
 /* One picker serves both the detected applications and the portal row. */
 static int
 app_picker_count(int cat, int *ids, int max)
 {
-    if (cat == DEFAULT_PORTAL_CAT) {
+    if (cat == DEFAULT_PORTAL_CAT || cat == DEFAULT_SCREENCAST_CAT) {
         (void)ids;
         (void)max;
         return g_portal_count;
@@ -6142,7 +6203,7 @@ static int
 app_picker_scroll_max(void)
 {
     int cat = g_ui.app_picker_cat;
-    if (cat < 0 || cat > APP_CAT_COUNT)
+    if (cat < 0 || cat > DEFAULT_SCREENCAST_CAT)
         return 0;
     int ids[MAX_DESKTOP_APPS];
     int count = app_picker_count(cat, ids, MAX_DESKTOP_APPS);
@@ -6156,7 +6217,7 @@ app_picker_rect(double *px, double *py, double *pw, double *ph)
 {
     int cat = g_ui.app_picker_cat;
     int ids[MAX_DESKTOP_APPS];
-    int count = (cat >= 0 && cat <= APP_CAT_COUNT)
+    int count = (cat >= 0 && cat <= DEFAULT_SCREENCAST_CAT)
         ? app_picker_count(cat, ids, MAX_DESKTOP_APPS) : 0;
     int rows = app_picker_visible_rows(count, cat == 0);
     if (cat == 0)
@@ -6174,7 +6235,7 @@ paint_app_picker(cairo_t *cr)
     if (!g_ui.app_picker_open)
         return;
     int cat = g_ui.app_picker_cat;
-    if (cat < 0 || cat > APP_CAT_COUNT) {
+    if (cat < 0 || cat > DEFAULT_SCREENCAST_CAT) {
         g_ui.app_picker_open = 0;
         return;
     }
@@ -6198,9 +6259,10 @@ paint_app_picker(cairo_t *cr)
     cairo_fill(cr);
     paint_card(cr, px, py, pw, ph);
 
-    const char *picker_title = cat == DEFAULT_PORTAL_CAT
-        ? "Default portal" : APP_CATEGORIES[cat].label;
-    const char *picker_hint = cat == DEFAULT_PORTAL_CAT
+    const char *picker_title = (cat == DEFAULT_PORTAL_CAT) ? "Default portal"
+        : (cat == DEFAULT_SCREENCAST_CAT) ? "Screen cast portal"
+        : APP_CATEGORIES[cat].label;
+    const char *picker_hint = (cat == DEFAULT_PORTAL_CAT || cat == DEFAULT_SCREENCAST_CAT)
         ? "Select a detected XDG portal backend"
         : "Select a detected application";
     text_draw(cr, picker_title, 16.0, 700, C_FG, 0.98,
@@ -6216,7 +6278,7 @@ paint_app_picker(cairo_t *cr)
     }
 
     if (count == 0 && !custom) {
-        const char *empty = cat == DEFAULT_PORTAL_CAT
+        const char *empty = (cat == DEFAULT_PORTAL_CAT || cat == DEFAULT_SCREENCAST_CAT)
             ? "No XDG portals were found." : "No matching applications were found.";
         text_draw(cr, empty, 10.0, 400,
                   C_DIM, 0.85, px + 22.0, py + 84.0, ALIGN_LEFT, 0.1);
@@ -6230,11 +6292,13 @@ paint_app_picker(cairo_t *cr)
 
         const char *choice_name, *choice_id;
         int on;
-        if (cat == DEFAULT_PORTAL_CAT) {
+        if (cat == DEFAULT_PORTAL_CAT || cat == DEFAULT_SCREENCAST_CAT) {
             const PortalChoice *p = &g_portal_choices[i];
             choice_name = p->name;
             choice_id = p->id;
-            on = !strcmp(g_default_portal, p->id);
+            on = (cat == DEFAULT_PORTAL_CAT)
+                ? !strcmp(g_default_portal, p->id)
+                : !strcmp(g_screencast_portal, p->id);
         } else {
             const DesktopApp *d = &g_desktop_apps[ids[i]];
             choice_name = d->name;
@@ -6583,7 +6647,7 @@ static void page_startup(cairo_t *cr)
 #define DEFAPP_ROW_H  58.0
 #define DEFAPP_GAP    6.0
 #define DEFAPP_NOTE_Y (WIN_H - 54.0)
-#define DEFAPP_ROWS   (APP_CAT_COUNT + 1)
+#define DEFAPP_ROWS   (APP_CAT_COUNT + 2)
 
 static void defapp_geom(double *top, double *bottom, double *view_h)
 {
@@ -6686,19 +6750,24 @@ static void page_defaultapps(cairo_t *cr)
         cairo_stroke(cr);
     }
 
-    /* The portal setting is the last row and uses the exact same card and
-     * field treatment as the default-application rows above it. */
+    /* Portal rows use the same card/field treatment as default-app rows. */
     {
-        double ry = list_top + APP_CAT_COUNT * (DEFAPP_ROW_H + DEFAPP_GAP) -
-                    g_ui.defapp_scroll;
-        if (ry + DEFAPP_ROW_H >= list_top && ry <= list_bottom) {
+        struct { int cat; const char *title; const char *sub; } rows[] = {
+            { DEFAULT_PORTAL_CAT, "Default portal", "XDG desktop portal backend" },
+            { DEFAULT_SCREENCAST_CAT, "Screen cast portal", "Portal backend used for screen sharing/capture" },
+        };
+        for (int r = 0; r < 2; r++) {
+            double ry = list_top + (APP_CAT_COUNT + r) * (DEFAPP_ROW_H + DEFAPP_GAP) -
+                        g_ui.defapp_scroll;
+            if (ry + DEFAPP_ROW_H < list_top || ry > list_bottom)
+                continue;
             paint_card(cr, CONTENT_X, ry, CONTENT_W, DEFAPP_ROW_H);
-            text_draw(cr, "Default portal", 12.0, 600, C_FG, 0.96,
+            text_draw(cr, rows[r].title, 12.0, 600, C_FG, 0.96,
                       CONTENT_X + 20.0, ry + 12.0, ALIGN_LEFT, 0.1);
-            text_draw(cr, "XDG desktop portal backend", 8.8, 400, C_DIM, 0.75,
+            text_draw(cr, rows[r].sub, 8.8, 400, C_DIM, 0.75,
                       CONTENT_X + 20.0, ry + 33.0, ALIGN_LEFT, 0.1);
 
-            int idx = add_hit(HIT_APP_FIELD, DEFAULT_PORTAL_CAT, 0,
+            int idx = add_hit(HIT_APP_FIELD, rows[r].cat, 0,
                               field_x, ry + 11.0, field_w, 36.0);
             int hot = hit_hover(idx);
             rgba(cr, C_TRACK, 0.9);
@@ -6714,7 +6783,7 @@ static void page_defaultapps(cairo_t *cr)
                             field_w - 2.0, 34.0);
             cairo_clip(cr);
             char name[PORTAL_NAME_MAX + PORTAL_ID_MAX];
-            defaultportal_selected_name(name, sizeof name);
+            defaultapps_selected_name(rows[r].cat, name, sizeof name);
             text_draw(cr, name, 10.5, 500, C_FG, 0.94,
                       field_x + 12.0, ry + 20.0, ALIGN_LEFT, 0.1);
             cairo_restore(cr);
@@ -10875,7 +10944,7 @@ static void keyboard_key(void *data, struct wl_keyboard *keyboard,
             if (sym == XKB_KEY_Page_Down || sym == XKB_KEY_Page_Up) {
                 int cat = g_ui.app_picker_cat;
                 int ids[MAX_DESKTOP_APPS];
-                int count = (cat >= 0 && cat <= APP_CAT_COUNT)
+                int count = (cat >= 0 && cat <= DEFAULT_SCREENCAST_CAT)
                     ? app_picker_count(cat, ids, MAX_DESKTOP_APPS) : 0;
                 step = app_picker_visible_rows(count, cat == 0);
             }
