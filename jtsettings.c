@@ -735,6 +735,7 @@ enum {
     TOG_WINDOW_BUTTONS,
     TOG_RAINBOW,
     TOG_FULLSCREEN_TEARING,
+    TOG_OPTIMIZE_DESKTOP,
     TOG_COUNT
 };
 
@@ -1233,12 +1234,16 @@ static void ui_clear_interaction(void)
         zoom_cancel();
 }
 
+static int optimize_desktop_is_active(void);
+
 static void ui_set_page(int page)
 {
     if (page < 0 || page >= PAGE_COUNT || page == g_ui.page)
         return;
     ui_clear_interaction();
     g_ui.page = page;
+    if (page == PAGE_ABOUT)
+        g_ui.toggles[TOG_OPTIMIZE_DESKTOP] = optimize_desktop_is_active();
     nav_scroll_to_page(page);
 }
 
@@ -1283,6 +1288,7 @@ static void ui_init(void)
     /* Matches jtlabwc's default: fullscreen tearing is off unless a saved
      * fstearing.conf says otherwise (see tearing_load() below). */
     g_ui.toggles[TOG_FULLSCREEN_TEARING] = 0;
+    g_ui.toggles[TOG_OPTIMIZE_DESKTOP] = optimize_desktop_is_active();
 
     g_ui.sliders[SL_POINTER] = 0.52;
     g_ui.sliders[SL_REPEAT] = (45.0 - 15.0) / 65.0;
@@ -8277,6 +8283,149 @@ static void sysfacts_init(void)
 }
 
 /* ------------------------------------------------------------------ */
+/*  Optimize desktop                                                   */
+/* ------------------------------------------------------------------ */
+
+#define OPT_WIFI_CONF "/etc/NetworkManager/conf.d/99-jt-optimize.conf"
+
+static void
+optimize_fontconf_path(char *buf, size_t n)
+{
+    snprintf(buf, n, "%s/.config/fontconfig/conf.d/99-jt-optimize.conf",
+             user_home());
+}
+
+static int
+optimize_wifi_is_off(void)
+{
+    FILE *f = fopen(OPT_WIFI_CONF, "r");
+    if (!f) return 0;
+    char line[256];
+    int ok = 0;
+    while (fgets(line, sizeof line, f)) {
+        char tmp[256];
+        snprintf(tmp, sizeof tmp, "%s", line);
+        char *s = startup_trim(tmp);
+        if (strncmp(s, "wifi.powersave", 14) == 0) {
+            const char *eq = strchr(s, '=');
+            if (eq) {
+                char rhs[64];
+                snprintf(rhs, sizeof rhs, "%s", eq + 1);
+                char *v = startup_trim(rhs);
+                if (atoi(v) == 2)
+                    ok = 1;
+            }
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
+static int
+optimize_fonts_are_off(void)
+{
+    char path[512];
+    optimize_fontconf_path(path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char buf[4096];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return strstr(buf, "antialias") != NULL &&
+           strstr(buf, "hinting") != NULL &&
+           strstr(buf, "<bool>false</bool>") != NULL;
+}
+
+static int
+optimize_desktop_is_active(void)
+{
+    return optimize_wifi_is_off() && optimize_fonts_are_off();
+}
+
+static void
+optimize_apply_fonts(int enable)
+{
+    char path[512];
+    optimize_fontconf_path(path, sizeof path);
+
+    if (!enable) {
+        unlink(path);
+        return;
+    }
+
+    startup_mkdirs(path);
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return;
+    fprintf(f,
+            "<?xml version=\"1.0\"?>\n"
+            "<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n"
+            "<fontconfig>\n"
+            "  <!-- Managed by jtsettings: Optimize desktop -->\n"
+            "  <match target=\"font\">\n"
+            "    <edit name=\"antialias\" mode=\"assign\"><bool>false</bool></edit>\n"
+            "    <edit name=\"hinting\" mode=\"assign\"><bool>false</bool></edit>\n"
+            "  </match>\n"
+            "</fontconfig>\n");
+    fclose(f);
+}
+
+static int
+optimize_apply_wifi(int enable)
+{
+    char cmd[1024];
+    if (enable) {
+        snprintf(cmd, sizeof cmd,
+                 "pkexec sh -c 'mkdir -p /etc/NetworkManager/conf.d && "
+                 "printf \"[connection]\\nwifi.powersave = 2\\n\" > %s && "
+                 "(nmcli general reload >/dev/null 2>&1 || "
+                 "systemctl reload NetworkManager >/dev/null 2>&1 || true)'",
+                 OPT_WIFI_CONF);
+    } else {
+        snprintf(cmd, sizeof cmd,
+                 "pkexec sh -c 'rm -f %s && "
+                 "(nmcli general reload >/dev/null 2>&1 || "
+                 "systemctl reload NetworkManager >/dev/null 2>&1 || true)'",
+                 OPT_WIFI_CONF);
+    }
+
+    char *stdout_buf = NULL;
+    char *stderr_buf = NULL;
+    gint status = 0;
+    GError *err = NULL;
+    gboolean ok = g_spawn_command_line_sync(cmd, &stdout_buf, &stderr_buf,
+                                            &status, &err);
+    g_free(stdout_buf);
+    g_free(stderr_buf);
+    if (err)
+        g_error_free(err);
+    if (!ok)
+        return 0;
+    return g_spawn_check_wait_status(status, NULL);
+}
+
+static void
+optimize_desktop_apply(int enable)
+{
+    /* Apply Wi-Fi first (needs privilege); only change fonts if that succeeds,
+     * so the two managed changes stay in sync. */
+    int wifi_ok = optimize_apply_wifi(enable);
+    if (!wifi_ok) {
+        g_ui.toggles[TOG_OPTIMIZE_DESKTOP] = optimize_desktop_is_active() ? 1 : 0;
+        ui_toast("Wi-Fi power saving change was not applied (permission denied/cancelled)");
+        return;
+    }
+
+    optimize_apply_fonts(enable);
+
+    /* Refresh toggle to reflect actual state. */
+    g_ui.toggles[TOG_OPTIMIZE_DESKTOP] = optimize_desktop_is_active() ? 1 : 0;
+    ui_toast(enable ? "Desktop optimizations enabled (fonts: restart apps)"
+                    : "Desktop optimizations disabled (fonts: restart apps)");
+}
+
+/* ------------------------------------------------------------------ */
 /*  Page: About                                                        */
 /* ------------------------------------------------------------------ */
 
@@ -8310,10 +8459,12 @@ static const RepoLink ABOUT_REPOS[] = {
 #define ABOUT_DL_Y (ABOUT_LINKS_Y + ABOUT_REPO_COUNT * \
                     (ABOUT_LINK_H + ABOUT_LINK_GAP) + 22.0)
 #define ABOUT_DL_H 58.0
+#define ABOUT_OPT_Y (ABOUT_DL_Y + ABOUT_DL_H + 42.0)
+#define ABOUT_OPT_H 44.0
 
 static double about_max_scroll(void)
 {
-    double bottom = ABOUT_DL_Y + ABOUT_DL_H + ABOUT_BOTTOM_PAD;
+    double bottom = ABOUT_OPT_Y + ABOUT_OPT_H + ABOUT_BOTTOM_PAD;
     double max = bottom - ABOUT_VIEW_BOTTOM;
     return max > 0.0 ? max : 0.0;
 }
@@ -8454,6 +8605,15 @@ static void page_about(cairo_t *cr)
         text_draw(cr, "github.com/arch-user-sudo/jtcontrol/releases",
                   8.5, 400, C_DIM, 0.8,
                   gx + 18.0, dy + 28.0, ALIGN_LEFT, 0.1);
+    }
+
+    double oy = ABOUT_OPT_Y + sy;
+    if (oy + ABOUT_OPT_H >= view_top - 20.0 && oy - 20.0 <= view_bottom) {
+        section_label(cr, "DESKTOP", gx + 4.0, oy - 18.0);
+        paint_toggle_row(cr, gx, oy, gw, "Optimize desktop",
+                         "Disable Wi-Fi power saving and font antialiasing/hinting",
+                         g_ui.toggles[TOG_OPTIMIZE_DESKTOP],
+                         TOG_OPTIMIZE_DESKTOP);
     }
 
     g_hit_clip_top = -1.0;
@@ -9656,13 +9816,18 @@ static void ui_activate(App *a, int idx)
         break;
     case HIT_TOGGLE:
         if (h->a >= 0 && h->a < TOG_COUNT) {
-            g_ui.toggles[h->a] = !g_ui.toggles[h->a];
-            if (input_toggle(h->a))
-                input_commit();
-            else if (h->a == TOG_BORDER_ANIM ||
-                     h->a == TOG_WINDOW_BUTTONS ||
-                     h->a == TOG_RAINBOW)
-                appearance_commit(h->a);
+            if (h->a == TOG_OPTIMIZE_DESKTOP) {
+                int enable = !optimize_desktop_is_active();
+                optimize_desktop_apply(enable);
+            } else {
+                g_ui.toggles[h->a] = !g_ui.toggles[h->a];
+                if (input_toggle(h->a))
+                    input_commit();
+                else if (h->a == TOG_BORDER_ANIM ||
+                         h->a == TOG_WINDOW_BUTTONS ||
+                         h->a == TOG_RAINBOW)
+                    appearance_commit(h->a);
+            }
         }
         break;
     case HIT_START_TOGGLE:
